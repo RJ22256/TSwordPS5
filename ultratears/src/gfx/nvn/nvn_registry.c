@@ -51,7 +51,7 @@ static void nvn_nop_thunk(Cpu *c) { (void)c; }
 
 // The guest address for an NVN name: its thunk's, an empty function for the GPU-only commands the null device ignores
 // (hle_nvn.c g_nops), or a host stub that stops the game naming it when it is called.
-/* TSword: the graphics-call profile (TOTK_NVN_PROF; =0 off). Each NVN thunk the game is given goes through a wrapper that times
+/* TSword: the graphics-call profile (TOTK_NVN_PROF=1). Each NVN thunk the game is given goes through a wrapper that times
    the call with the CPU's time-stamp counter (a clock read per call would cost more than many of the calls), on the
    game's main thread apart from its other threads. nvn_prof_report (from the [frametime] line, nvn/hle_nvn.c) logs the
    functions that took the most time per frame. (MacNativeGames' DM_NVN_PROF wraps the implementations in assembly, not
@@ -80,14 +80,14 @@ static void prof_call(unsigned i, Cpu *c) {
     else { atomic_fetch_add_explicit(&g_prof_other_t[i], d, memory_order_relaxed); atomic_fetch_add_explicit(&g_prof_other_n[i], 1, memory_order_relaxed); }
 }
 #include "nvn_prof_wrappers.h"
-// (on in TSword 0.5.8, the test build: TOTK_NVN_PROF=0 turns it off)
-static int prof_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_NVN_PROF"); v = !(e && *e == '0'); } return v; }
+// (on in TSword 0.5.8, the test build; off since 0.5.9 - two counter reads around every NVN call: TOTK_NVN_PROF=1 on)
+static int prof_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_NVN_PROF"); v = e && *e == '1'; } return v; }
 static uint64_t prof_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static HostFn prof_wrap(const char *name, HostFn fn) {
     if (!prof_on() || g_prof_used >= NVN_PROF_SLOTS) return fn;
     unsigned i = g_prof_used++;
     g_prof_real[i] = fn; g_prof_name[i] = name;
-    if (i == 0) LOG("[nvnprof] the graphics calls are timed (TOTK_NVN_PROF=0: not): a [nvnprof] line with each [frametime] line");
+    if (i == 0) LOG("[nvnprof] the graphics calls are timed (TOTK_NVN_PROF=1): a [nvnprof] line with each [frametime] line");
     return g_prof_wrap[i];
 }
 // the window since the last report, over `frames` presents: the calls' time on the main thread and the others, and the

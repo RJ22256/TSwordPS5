@@ -24,7 +24,7 @@ static FnTable tables[MAX_MODULES];
 
 // HLE stubs live at fake addresses HLE_BASE + 16*i
 #define MAX_HLE 4096
-typedef struct { const char *name; HostFn fn; void *native; char ret; } HleSlot;
+typedef struct HleSlotS { const char *name; HostFn fn; void *native; char ret; } HleSlot;
 static HleSlot hle_slots[MAX_HLE];
 static int hle_count;
 
@@ -55,9 +55,25 @@ HostFn hle_lookup_impl(const char *name) {
     return e ? e->fn : NULL;
 }
 
-// HLE_NATIVE: the slot being called (set by dispatch_slow, which every host call passes through: host stubs are not
-// cached in the dispatch cache).
-static __thread const HleSlot *t_native;
+/* (TSword PS5 0.5.9) What rt_dispatch keeps per thread - its dispatch cache, its preemption flag and the host call it
+   is starting - lives in the guest thread's Cpu, in the padding between fpsr and v that lifted code never touches
+   (cpu.h; guest_cpu_new zeroes it), instead of in thread-locals. The console's titles build with -femulated-tls, where
+   a thread-local is a call to __emutls_get_address and pthread_getspecific: rt_dispatch read two on every indirect
+   call of the game (the dispatch lookup measured 8.8-9.2 ns that way, 1.3-1.5 ns through the Cpu, on a Zen 2 PC with
+   the console SDK's emutls.c), and every host call (NVN, SVCs' HLE functions) wrote and read three more. Cpu's
+   layout, and so the game code id, is unchanged. */
+#define DCACHE 4096
+typedef struct { uint64_t addr; GuestFn fn; } DEnt;
+typedef struct {
+    volatile int *preempt;     // the thread's preemption request flag (threads.c), once it has one
+    DEnt *cache;               // its dispatch cache (DCACHE entries), made at its first indirect call
+    GuestFn hostfn;            // dispatch_slow -> hle_fn_thunk: the HLE function or override being entered
+    const char *hostname;
+    const struct HleSlotS *native;   // dispatch_slow -> hle_native_thunk: the HLE_NATIVE slot being entered
+} CpuDisp;
+_Static_assert(sizeof(CpuDisp) <= sizeof(((Cpu *)0)->_pad), "CpuDisp fits Cpu's padding");
+_Static_assert(offsetof(Cpu, _pad) % 8 == 0, "CpuDisp aligned");
+static inline CpuDisp *disp(Cpu *c) { return (CpuDisp *)(void *)c->_pad; }
 // The virtual cores (host/threads.c); these defaults where there are none (unit tests, probes)
 __attribute__((weak)) int runtime_core_away(void) { return 0; }
 __attribute__((weak)) void runtime_core_back(int *away) { (void)away; }
@@ -66,13 +82,11 @@ __attribute__((weak)) void runtime_core_back(int *away) { (void)away; }
    runs (a callback) runs inside it. Asynchronous preemption (host/threads.c) moves a thread off its virtual core only
    at 0: deeper, the host frames below may hold a host lock. */
 __thread int rt_host_depth;
-static __thread GuestFn t_hostfn;
-static __thread const char *t_hostname;   // (the stall report) the host call t_hostfn / t_native is
 // (TSword PS5 0.4.12) which host call a guest thread is in, for the stall report (host/threads.c)
 __attribute__((weak)) void runtime_thread_host(const char *name) { (void)name; }
 static void hle_fn_thunk(Cpu *c) {   // an HLE_FUNC or an override, counted in rt_host_depth
-    GuestFn f = t_hostfn;
-    if (!rt_host_depth) runtime_thread_host(t_hostname);
+    GuestFn f = disp(c)->hostfn;
+    if (!rt_host_depth) runtime_thread_host(disp(c)->hostname);
     rt_host_depth++;
     f(c);
     rt_host_depth--;
@@ -80,7 +94,7 @@ static void hle_fn_thunk(Cpu *c) {   // an HLE_FUNC or an override, counted in r
 }
 
 void hle_native_thunk(Cpu *c) {
-    const HleSlot *s = t_native;
+    const HleSlot *s = disp(c)->native;
     uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = s->native;
     char kind = s->ret;
     int away = 0;
@@ -205,23 +219,21 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return NULL;
 }
 
-// Small direct-mapped cache in front of the binary search
-#define DCACHE 4096
-static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+// Small direct-mapped cache in front of the binary search: the thread's, in its Cpu (CpuDisp)
 
-static GuestFn dispatch_slow(Cpu *c) {
+static GuestFn dispatch_slow(Cpu *c, DEnt *dc) {
     uint64_t pc = c->pc;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].native) { t_native = &hle_slots[i]; return hle_native_thunk; }
-            if (hle_slots[i].fn) { t_hostfn = hle_slots[i].fn; t_hostname = hle_slots[i].name; return hle_fn_thunk; }
+            if (hle_slots[i].native) { disp(c)->native = &hle_slots[i]; return hle_native_thunk; }
+            if (hle_slots[i].fn) { disp(c)->hostfn = hle_slots[i].fn; disp(c)->hostname = hle_slots[i].name; return hle_fn_thunk; }
             unimpl_pc = pc;
             return hle_unimplemented;
         }
     }
     for (int i = 0; i < override_count; i++)
-        if (overrides[i].addr == pc) { t_hostfn = overrides[i].fn; t_hostname = "a game function's override"; return hle_fn_thunk; }
+        if (overrides[i].addr == pc) { disp(c)->hostfn = overrides[i].fn; disp(c)->hostname = "a game function's override"; return hle_fn_thunk; }
     GuestFn f = dispatch_lookup(pc);
     if (!f) {
         uint64_t off = 0;
@@ -229,9 +241,11 @@ static GuestFn dispatch_slow(Cpu *c) {
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", (unsigned long long)pc, (unsigned long long)c->x[30],
               s ? s : "?", (unsigned long long)off);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    dcache[h].addr = pc;
-    dcache[h].fn = f;
+    if (dc) {
+        unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
+        dc[h].addr = pc;
+        dc[h].fn = f;
+    }
     return f;
 }
 
@@ -241,11 +255,29 @@ static GuestFn dispatch_slow(Cpu *c) {
 __thread volatile int *rt_preempt_flag;
 void (*rt_preempt_fn)(void);
 
+// The thread's preemption flag, from the thread-local until threads.c has set it (then kept in the Cpu: it stays the
+// same until the thread ends), and its dispatch cache, made at its first indirect call.
+static __attribute__((noinline)) volatile int *dispatch_preempt_flag(Cpu *c) {
+    volatile int *f = rt_preempt_flag;
+    if (f) disp(c)->preempt = f;
+    return f;
+}
+static __attribute__((noinline)) DEnt *dispatch_cache_new(Cpu *c) {
+    DEnt *dc = calloc(DCACHE, sizeof *dc);   // (none: every call takes the slow path, as correct, only slower)
+    disp(c)->cache = dc;
+    return dc;
+}
+
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
 void rt_dispatch(Cpu *c) {
-    if (__builtin_expect(rt_preempt_flag && *rt_preempt_flag, 0)) rt_preempt_fn();
+    CpuDisp *d = disp(c);
+    volatile int *pf = d->preempt;
+    if (__builtin_expect(!pf, 0)) pf = dispatch_preempt_flag(c);
+    if (__builtin_expect(pf && *pf, 0)) rt_preempt_fn();
+    DEnt *dc = d->cache;
+    if (__builtin_expect(!dc, 0)) dc = dispatch_cache_new(c);
     unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
-    GuestFn f = dcache[h].addr == c->pc ? dcache[h].fn : dispatch_slow(c);
+    GuestFn f = dc && dc[h].addr == c->pc ? dc[h].fn : dispatch_slow(c, dc);
     __attribute__((musttail)) return f(c);
 }
 

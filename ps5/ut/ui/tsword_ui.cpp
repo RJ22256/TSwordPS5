@@ -65,10 +65,11 @@ const Choice k_fg[] = {{"", "Off"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}};
 const Choice k_speed[] = {{"safe", "Safe"}, {"", "Balanced"}, {"full", "Full"}};
 const Choice k_preempt[] = {{"", "Off"}, {"1", "On (experimental)"}};
 const Choice k_maxiv[] = {{"", "On (the game's)"}, {"1", "Off"}};
+const Choice k_shadow[] = {{"", "The game's (changes size)"}, {"1024", "1024"}, {"1536", "1536"}, {"2048", "2048"}};
 template <size_t N> constexpr int count(const Choice (&)[N]) { return (int)N; }
 
 struct Setting { const char *key; const Choice *opts; int n, def; bool live; int start, cur; };
-enum { S_RES, S_SCALE, S_FPS, S_UPSCALE, S_AA, S_SHARP, S_LAYOUT, S_OVERLAY, S_FG, S_SPEED, S_PREEMPT, S_MAXIV, S_COUNT };
+enum { S_RES, S_SCALE, S_FPS, S_UPSCALE, S_AA, S_SHARP, S_LAYOUT, S_OVERLAY, S_FG, S_SPEED, S_PREEMPT, S_MAXIV, S_SHADOW, S_COUNT };
 Setting g_set[S_COUNT] = {
     {"resolution", k_res, count(k_res), 0, false, 0, 0},
     {"scale", k_scale, count(k_scale), 4, false, 0, 0},
@@ -82,6 +83,7 @@ Setting g_set[S_COUNT] = {
     {"speedups", k_speed, count(k_speed), 1, false, 0, 0},
     {"TOTK_ASYNC_PREEMPT", k_preempt, count(k_preempt), 0, false, 0, 0},
     {"TOTK_MAX_INTERVAL", k_maxiv, count(k_maxiv), 0, false, 0, 0},
+    {"shadow_map", k_shadow, count(k_shadow), 0, false, 0, 0},
 };
 std::atomic<int> g_overlay_mode{0}, g_fg_mode{0};   // (read by other threads: the overlay, frame generation)
 
@@ -134,7 +136,7 @@ void setting_store(int which, int v) {
 std::string pending_restart(void) {
     std::string t;
     static const char *const names[S_COUNT] = {"resolution", "3D resolution", "frame rate", "upscaler", "anti-aliasing",
-                                               "sharpness", "button layout", "", "", "speed-ups", "thread preemption", "drop to 30 when slow"};
+                                               "sharpness", "button layout", "", "", "speed-ups", "thread preemption", "drop to 30 when slow", "shadow detail"};
     for (int i = 0; i < S_COUNT; i++)
         if (!g_set[i].live && g_set[i].cur != g_set[i].start) t += (t.empty() ? "" : ", ") + std::string(names[i]);
     return t;
@@ -626,6 +628,9 @@ void page_video(float rs) {
     opt_section("Image");
     choice_row(S_AA, "Anti-aliasing", "Smooths the 3D scene's edges: the game's own FXAA, SMAA (sharper, a little slower) or "
                "none. Applies at the next start.");
+    choice_row(S_SHADOW, "Shadow detail", "The sun's shadow map. The game's own shrinks it to the area it covers, down to about "
+               "400 near the ground: foliage shadows turn blocky and jump as it changes size. A fixed size keeps them sharp "
+               "and steady: 1536 is TSword's (a little GPU time); 2048 is the sharpest. Applies at the next start.");
     opt_end();
 }
 

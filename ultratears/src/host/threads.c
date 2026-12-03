@@ -32,6 +32,7 @@
 #include "host.h"
 #include "ipc.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,6 +160,10 @@ static unsigned long os_tid_self(void) { return (unsigned long)pthread_getthread
 static unsigned long os_tid_self(void) { return (unsigned long)syscall(SYS_gettid); }
 #endif
 static int os_times(unsigned long tid, uint64_t *run, uint64_t *delay) {
+#ifdef __PROSPERO__
+    (void)tid; (void)run; (void)delay;
+    return 0;   // (TSword PS5 0.5.9: no /proc - an fopen refused per guest thread per report)
+#endif
     char path[64];
     snprintf(path, sizeof path, "/proc/self/task/%lu/schedstat", tid);
     FILE *f = fopen(path, "r");
@@ -647,11 +652,15 @@ static void core_take_wait(thr_t *t);
    sets the frame rate. A thread moves when it takes another core than the one it was last placed for. */
 void ps5_pin_core(int core);
 static __thread int t_pinned = -1;
+static _Atomic uint64_t g_repins;   // (0.5.9) moves to another physical core, for the thread report
 #endif
 static void core_take(thr_t *t) {   // holding G
     core_take_wait(t);
 #ifdef __PROSPERO__
-    if (t == t_self && t->cur_core >= 0 && t->cur_core != t_pinned) t_pinned = t->cur_core, ps5_pin_core(t->cur_core);
+    if (t == t_self && t->cur_core >= 0 && t->cur_core != t_pinned) {
+        if (t_pinned >= 0) atomic_fetch_add_explicit(&g_repins, 1, memory_order_relaxed);
+        t_pinned = t->cur_core, ps5_pin_core(t->cur_core);
+    }
 #endif
 }
 static void core_take_wait(thr_t *t) {   // holding G; waits until a core in t's mask is handed over
@@ -856,9 +865,13 @@ void runtime_threads_report(unsigned frames) {
             if (r[j].hold > r[i].hold) { row t = r[i]; r[i] = r[j]; r[j] = t; }
     // "on a core": the time holding a virtual core (the three cores give at most 3x the frame); "away": neither on a
     // core nor in a guest wait - a host service that gave its core up (GPU, audio, files), or the host not running it
+    double repins = 0;
+#ifdef __PROSPERO__
+    { static uint64_t last_repins; uint64_t rp = atomic_load_explicit(&g_repins, memory_order_relaxed); repins = (double)(rp - last_repins) / frames; last_repins = rp; }
+#endif
     fprintf(stderr, "[totk] guest threads per frame: virtual cores held %.2f of %.2f ms, waiting for a virtual core %.2f ms in all, "
-            "wake latency %.0f us average (%.0f wakes a frame); host: CPU %.2f ms, waiting for a processor %.2f ms\n", hold_all, 3 * frame_ms, core_all,
-            wakes_all ? wake_all / wakes_all / 1e3 : 0.0, wakes_all / frames, cpu_all, dly_all);
+            "wake latency %.0f us average (%.0f wakes a frame), %.1f moves to another physical core; host: CPU %.2f ms, waiting for a processor %.2f ms\n",
+            hold_all, 3 * frame_ms, core_all, wakes_all ? wake_all / wakes_all / 1e3 : 0.0, wakes_all / frames, repins, cpu_all, dly_all);
     for (int i = 0; i < n && i < 10; i++) {
         double away = frame_ms > 0 ? frame_ms - r[i].all - r[i].core - r[i].hold : 0.0;
         fprintf(stderr, "[totk]   thread %#x prio %d: on a core %.1f ms, core wait %.2f ms (%.1f), blocked %.1f ms (lock %.1f, cond %.1f, address %.1f, sync %.1f; %.1f waits), "

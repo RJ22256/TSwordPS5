@@ -853,7 +853,12 @@ static void cs_dump(void) {   // 每帧调一次（出图处） | Called once pe
     int on = g_cs.on; memset(&g_cs, 0, sizeof g_cs); g_cs.on = on; g_cs.frame0 = f; pthread_mutex_unlock(&g_cs_mu);
 }
 static __thread uint32_t t_rec_hist[OP_COUNT_]; static __thread uint32_t t_rec_n;
-static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) { cs_op(op, size); if (op < OP_COUNT_) t_rec_hist[op]++; } }
+/* (TSword PS5 0.5.9) t_rec_hist only for DM_NVN_RECLOG: a thread-local per recorded command was a call to
+   __emutls_get_address on the console (-femulated-tls), for a count nothing read. */
+static int reclog_limit(void);
+static int g_rec_hist_on = -1;
+static inline int rec_hist_on(void) { if (__builtin_expect(g_rec_hist_on < 0, 0)) g_rec_hist_on = reclog_limit() > 0; return g_rec_hist_on; }
+static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) { cs_op(op, size); if (op < OP_COUNT_ && __builtin_expect(rec_hist_on(), 0)) t_rec_hist[op]++; } }
 // TOTK: records are written into a growable host buffer per command buffer, never into game command memory.
 // Games hand the same command memory to several command buffers recording concurrently (budgeted for real NVN
 // encodings); our records are larger and would overwrite each other there. The game's memory is accounted only.
@@ -927,7 +932,7 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     o->recording = 1; o->cur = o->seg;   /* the previous recording was copied at EndRecording */
     o->rec_start = o->cmd_used;
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->hw_used -= 8;   /* BEGIN/END records have no hardware equivalent */
-    o->hw_start = o->hw_used; memset(t_rec_hist, 0, sizeof t_rec_hist);
+    o->hw_start = o->hw_used; if (rec_hist_on()) memset(t_rec_hist, 0, sizeof t_rec_hist);
 }
 // TOTK: an NVN command handle lives in the command buffer's control memory; games reuse command memory
 // for later recordings while still calling earlier handles (observed: temporary command buffers sharing one
@@ -2798,11 +2803,14 @@ static void ft_report(void) {
     double ymsf = yt >= yt0 ? (yt - yt0) / 1e6 / (n + g_ft.skipped) : 0, ynf = yn >= yn0 ? (double)(yn - yn0) / (n + g_ft.skipped) : 0;
     yn0 = yn; yt0 = yt;
     LOG("[frametime] gameplay, %u frames (%u menu / loading frames left out) in %.1f s: %.1f fps, frame on screen p50 %.1f / p90 %.1f / max %.1f ms; "
-        "%s; held at 30 by the game in %.0f%% of frames; %s; game thread's graphics calls p50 %.1f ms; per frame: display-slot wait %.1f ms, "
+        "%s; held at 30 by the game in %.0f%% of frames; %s; graphics submit+present (the translation thread's) p50 %.1f ms; per frame: display-slot wait %.1f ms, "
         "main thread on its core %.1f ms (yielding %.1f ms in %.0f yields), waiting for a core %.1f ms, blocked %.1f ms",
         n, g_ft.skipped, (now_ns() - g_ft.t0) / 1e9, sum > 0 ? n * 1000.0 / sum : 0, ft_pct(fr, n, 50), ft_pct(fr, n, 90), fr[n - 1],
         work, 100.0 * g_ft.held / n, gpu, ft_pct(nv, n, 50), g_ft.slot / n, g_ft.on_core / n, ymsf, ynf, g_ft.core_wait / n, g_ft.blocked / n);
     { void nvn_prof_report(unsigned frames); nvn_prof_report(n + g_ft.skipped); }   // (nvn_registry.c, TOTK_NVN_PROF=1)
+    // (0.5.9) the guest threads over the same frames, the busiest first: their virtual core held, waited for, blocked
+    // by kind, wake latency (host/threads.c) - where the game's own time goes. Not twice with TOTK_STATS's own.
+    if (!dm_stats()) { void runtime_threads_report(unsigned frames); runtime_threads_report(n + g_ft.skipped); }
     uint64_t t = now_ns();
     unsigned char play[LFN]; uint64_t playf[LFN]; memcpy(play, g_ft.play, sizeof play); memcpy(playf, g_ft.playf, sizeof playf);
     memset(&g_ft, 0, sizeof g_ft); g_ft.t0 = t;
