@@ -477,7 +477,7 @@ static void stack_give(void *base, size_t size) {
 // TOTK_PS5_PIN=0 (ultratears.cfg; speed-ups=safe sets it): the scheduler's placement.
 int scePthreadSetaffinity(pthread_t, uint64_t);
 int scePthreadGetaffinity(pthread_t, uint64_t *);
-static uint64_t g_host_cpus, g_core_cpus[3];
+static uint64_t g_host_cpus, g_core_cpus[3], g_guest_cpus;
 static int g_pin;
 
 static void cpu_placement(void) {
@@ -500,6 +500,7 @@ static void cpu_placement(void) {
     uint64_t guest = 0;
     for (int i = 0; i < 3; i++) g_core_cpus[i] = 3ull << pairs[np - 3 + i], guest |= g_core_cpus[i];
     g_host_cpus = all & ~guest;
+    g_guest_cpus = guest;
     g_pin = 1;
     scePthreadSetaffinity(pthread_self(), g_host_cpus);
     fprintf(stderr, "[cpu] %d CPUs (mask %llx): the game's cores 0-2 on CPUs %d-%d, %d-%d, %d-%d; every other thread on "
@@ -509,7 +510,10 @@ static void cpu_placement(void) {
 }
 
 // (host/threads.c core_take: a game thread holding that core, the first time since it held another)
+// (0.5.10) core -1: all three game cores' CPUs at once (Quick core hand-over: no move to another processor, and no
+// system call, when a thread takes another of the game's cores)
 void ps5_pin_core(int core) {
+    if (g_pin && core == -1) scePthreadSetaffinity(pthread_self(), g_guest_cpus);
     if (g_pin && core >= 0 && core < 3) scePthreadSetaffinity(pthread_self(), g_core_cpus[core]);
 }
 

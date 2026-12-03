@@ -231,6 +231,8 @@ static void wake(thr_t *t, int64_t res) { wait_unlink(t); t->wkind = 0; t->woke 
 // 挂起直到被唤醒或超时（ns<0 无限、0 立即超时）；返回 wres 或 R_TIMEOUT
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block_inner(thr_t *t, int kind, int64_t ns);
+static int fast_wake_on(void);        // (0.5.10, beside block below)
+static int quick_handover_on(void);
 // ---------- Virtual cores ----------
 // Horizon runs at most one thread per core, and TOTK keys per-core data (allocators, job queues) by
 // GetCurrentCoreNumber without locks. Guest threads therefore hold one of the three application cores while they
@@ -657,7 +659,9 @@ static _Atomic uint64_t g_repins;   // (0.5.9) moves to another physical core, f
 static void core_take(thr_t *t) {   // holding G
     core_take_wait(t);
 #ifdef __PROSPERO__
-    if (t == t_self && t->cur_core >= 0 && t->cur_core != t_pinned) {
+    if (t == t_self && t->cur_core >= 0 && quick_handover_on()) {   // (0.5.10) once, on all three game cores' CPUs
+        if (t_pinned != 99) t_pinned = 99, ps5_pin_core(-1);
+    } else if (t == t_self && t->cur_core >= 0 && t->cur_core != t_pinned) {
         if (t_pinned >= 0) atomic_fetch_add_explicit(&g_repins, 1, memory_order_relaxed);
         t_pinned = t->cur_core, ps5_pin_core(t->cur_core);
     }
@@ -681,11 +685,14 @@ static void core_take_wait(thr_t *t) {   // holding G; waits until a core in t's
     // microseconds (a worker's job ends, an SVC hands it over), and a sleep costs the host's wake latency on top
     // (15-20 us on the Steam Deck, 2026-11-04). core_grant sets cur_core under G; reading it here without G is a hint.
     static int64_t spin_ns = -1;
-    if (spin_ns < 0) { const char *e = getenv("TOTK_CORE_SPIN_US"); spin_ns = (e && *e ? atoll(e) : 0) * 1000; }   // [temporary] 0 by default, see pi_on
+    if (spin_ns < 0) { const char *e = getenv("TOTK_CORE_SPIN_US"); spin_ns = (e && *e ? atoll(e) : fast_wake_on() ? 20 : 0) * 1000; }   // [temporary] 0 by default, see pi_on; 20 with Fast wake-ups (0.5.10)
     if (spin_ns > 0) {
         g_unlock();
         uint64_t s0 = now_ns();
-        while (__atomic_load_n(&t->cur_core, __ATOMIC_ACQUIRE) < 0 && now_ns() - s0 < (uint64_t)spin_ns) __builtin_ia32_pause();
+        for (unsigned i = 1; __atomic_load_n(&t->cur_core, __ATOMIC_ACQUIRE) < 0; i++) {
+            __builtin_ia32_pause();
+            if (!(i & 31) && now_ns() - s0 >= (uint64_t)spin_ns) break;
+        }
         g_lock();
     }
     if (g_ap > 0 && t->cur_core < 0 && ap_target(t)) {   // most waits end within microseconds: spin before interrupting
@@ -766,6 +773,7 @@ void runtime_core_checkpoint(void) {
 extern __thread volatile int *rt_preempt_flag;   // runtime/dispatch.c
 extern void (*rt_preempt_fn)(void);
 static void preempt_point_set(thr_t *t) {
+    fast_wake_on(), quick_handover_on();   // (0.5.10: decided, and said in the log, on a thread with a full host stack)
     rt_preempt_fn = runtime_core_checkpoint;
     rt_preempt_flag = t && cores_enabled() && !getenv("TOTK_NO_PREEMPT") ? &t->preempt : NULL;   // TOTK_NO_PREEMPT=1: as before
 }
@@ -783,7 +791,7 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     static uint64_t handoff_ns;
     if (on < 0) {
         const char *e = getenv("TOTK_SPIN_HANDOFF_US");
-        handoff_ns = (uint64_t)(e && *e ? atoll(e) : 50) * 1000;
+        handoff_ns = (uint64_t)(e && *e ? atoll(e) : quick_handover_on() ? 10 : 50) * 1000;   // (0.5.10: 10 with Quick core hand-over)
         e = getenv("TOTK_SPIN");
         on = !(e && *e == '0');
     }
@@ -906,6 +914,46 @@ void runtime_threads_totals(uint64_t v[9]) {
     g_unlock();
 }
 
+/* (TSword PS5 0.5.10) Two experimental switches, Settings > Performance, ultratears.cfg:
+   TOTK_FAST_WAKE=1 (Fast wake-ups): a thread that blocks on a lock, a condition or an address watches for its wake for
+   up to TOTK_FAST_WAKE_US (40) before it sleeps, and one that waits for a virtual core for up to TOTK_CORE_SPIN_US (20)
+   - the game's frame is a chain of short hand-offs between its main thread and its workers (0.5.7's logs: the main
+   thread blocked on addresses 13.4 ms a frame), and each sleep added the console's wake latency to the chain. The
+   watch runs with G given up and costs a processor for those microseconds; a wake that comes later sleeps as before.
+   TOTK_QUICK_HANDOVER=1 (Quick core hand-over): a guest spin wait hands its core to a waiting thread after 10 us
+   instead of 50 (TOTK_SPIN_HANDOFF_US still wins), and game threads run on the three game cores' CPUs together, not
+   re-pinned to one physical core at each change of virtual core (a system call and a move to another processor). */
+static int g_fast_wake = -1, g_quick_handover = -1;
+static int fast_wake_on(void) {
+    if (g_fast_wake < 0) {
+        const char *e = getenv("TOTK_FAST_WAKE");
+        g_fast_wake = e && *e == '1';
+        fprintf(stderr, "[totk] fast wake-ups: %s (TOTK_FAST_WAKE)\n", g_fast_wake ? "on: blocked threads watch for their wake before sleeping" : "off");
+    }
+    return g_fast_wake;
+}
+static int quick_handover_on(void) {
+    if (g_quick_handover < 0) {
+        const char *e = getenv("TOTK_QUICK_HANDOVER");
+        g_quick_handover = e && *e == '1';
+        fprintf(stderr, "[totk] quick core hand-over: %s (TOTK_QUICK_HANDOVER)\n", g_quick_handover ? "on: spin waits give their core up after 10 us, game threads on all three game cores' CPUs" : "off");
+    }
+    return g_quick_handover;
+}
+static uint64_t fast_wake_ns(void) {
+    static int64_t v = -1;
+    if (v < 0) { const char *e = getenv("TOTK_FAST_WAKE_US"); v = (e && *e ? atoll(e) : 40) * 1000; if (v > 1000000) v = 1000000; }
+    return (uint64_t)v;
+}
+// Watches *flag (set under G by another thread) for up to ns, without G; the clock read every 32 passes. 1: it was set.
+static int spin_watch(const volatile int *flag, uint64_t ns) {
+    uint64_t t0 = now_ns();
+    for (unsigned i = 1;; i++) {
+        if (__atomic_load_n(flag, __ATOMIC_ACQUIRE)) return 1;
+        __builtin_ia32_pause();
+        if (!(i & 31) && now_ns() - t0 >= ns) return __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+    }
+}
 static int64_t block(thr_t *t,int kind,int64_t ns) {
     if (ns == 0) return block_inner(t, kind, ns);
     core_put(t); int64_t r = block_inner(t, kind, ns); core_take(t); return r;
@@ -932,6 +980,13 @@ static int64_t block_inner2(thr_t *t, int kind, int64_t ns) {
     uint64_t guest_deadline = det_wait ? guest_ns() + (uint64_t)ns : 0;
     if (ns > 0 && !det_wait) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
                   if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    if (!det_wait && kind >= 1 && kind <= 3 && fast_wake_on() && !t->woke) {   // (0.5.10) Fast wake-ups
+        uint64_t w = fast_wake_ns();
+        if (ns > 0 && (uint64_t)ns < w) w = (uint64_t)ns;
+        g_unlock();
+        spin_watch(&t->woke, w);
+        g_lock();   // (the loop reads woke under G: a wake while we watched set it, its signal unheard)
+    }
     while (!t->woke) {
         int rc;
         if (det_wait) {

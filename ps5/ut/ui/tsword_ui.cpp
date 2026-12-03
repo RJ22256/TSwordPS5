@@ -65,11 +65,12 @@ const Choice k_fg[] = {{"", "Off"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}};
 const Choice k_speed[] = {{"safe", "Safe"}, {"", "Balanced"}, {"full", "Full"}};
 const Choice k_preempt[] = {{"", "Off"}, {"1", "On (experimental)"}};
 const Choice k_maxiv[] = {{"", "On (the game's)"}, {"1", "Off"}};
+const Choice k_onoff[] = {{"", "Off"}, {"1", "On (experimental)"}};
 const Choice k_shadow[] = {{"", "The game's (changes size)"}, {"1024", "1024"}, {"1536", "1536"}, {"2048", "2048"}};
 template <size_t N> constexpr int count(const Choice (&)[N]) { return (int)N; }
 
 struct Setting { const char *key; const Choice *opts; int n, def; bool live; int start, cur; };
-enum { S_RES, S_SCALE, S_FPS, S_UPSCALE, S_AA, S_SHARP, S_LAYOUT, S_OVERLAY, S_FG, S_SPEED, S_PREEMPT, S_MAXIV, S_SHADOW, S_COUNT };
+enum { S_RES, S_SCALE, S_FPS, S_UPSCALE, S_AA, S_SHARP, S_LAYOUT, S_OVERLAY, S_FG, S_SPEED, S_PREEMPT, S_MAXIV, S_SHADOW, S_FASTWAKE, S_HANDOVER, S_COUNT };
 Setting g_set[S_COUNT] = {
     {"resolution", k_res, count(k_res), 0, false, 0, 0},
     {"scale", k_scale, count(k_scale), 4, false, 0, 0},
@@ -84,6 +85,8 @@ Setting g_set[S_COUNT] = {
     {"TOTK_ASYNC_PREEMPT", k_preempt, count(k_preempt), 0, false, 0, 0},
     {"TOTK_MAX_INTERVAL", k_maxiv, count(k_maxiv), 0, false, 0, 0},
     {"shadow_map", k_shadow, count(k_shadow), 0, false, 0, 0},
+    {"TOTK_FAST_WAKE", k_onoff, count(k_onoff), 0, false, 0, 0},
+    {"TOTK_QUICK_HANDOVER", k_onoff, count(k_onoff), 0, false, 0, 0},
 };
 std::atomic<int> g_overlay_mode{0}, g_fg_mode{0};   // (read by other threads: the overlay, frame generation)
 
@@ -136,7 +139,7 @@ void setting_store(int which, int v) {
 std::string pending_restart(void) {
     std::string t;
     static const char *const names[S_COUNT] = {"resolution", "3D resolution", "frame rate", "upscaler", "anti-aliasing",
-                                               "sharpness", "button layout", "", "", "speed-ups", "thread preemption", "drop to 30 when slow", "shadow detail"};
+                                               "sharpness", "button layout", "", "", "speed-ups", "thread preemption", "drop to 30 when slow", "shadow detail", "fast wake-ups", "quick core hand-over"};
     for (int i = 0; i < S_COUNT; i++)
         if (!g_set[i].live && g_set[i].cur != g_set[i].start) t += (t.empty() ? "" : ", ") + std::string(names[i]);
     return t;
@@ -662,6 +665,14 @@ void page_performance(float rs) {
                "frame (16.7 ms), the game shows each frame twice - 30 fps - until it's quicker again. Off: it never drops "
                "to 30 and runs as fast as it can, 40 or 50 fps where 30 was all it showed, the game's speed still right. "
                "Uneven on a 60 Hz TV, smoother on a 120 Hz one. Applies at the next start.");
+    choice_row(S_FASTWAKE, "Fast wake-ups", "The game passes each frame's work between its main thread and its workers "
+               "many times, and each hand-off put a thread to sleep for the console to wake. On: a waiting thread watches "
+               "for its wake for a few microseconds before it sleeps, using a spare processor. Experimental: if the "
+               "console freezes or it runs slower, set it off. Applies at the next start.");
+    choice_row(S_HANDOVER, "Quick core hand-over", "On: a thread spinning while it waits gives its core to another after "
+               "10 microseconds instead of 50, and the game's threads move between its three cores without moving to "
+               "another processor each time. Experimental: if the console freezes or it runs slower, set it off. "
+               "Applies at the next start.");
     opt_section("Overlay");
     choice_row(S_OVERLAY, "Performance overlay", "Top right: the frame rate (FPS), or everything (Full) - the CPU, the "
                "temperatures, memory, the frame times and the resolution. Applies at once.");
