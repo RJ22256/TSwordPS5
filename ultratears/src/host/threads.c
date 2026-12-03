@@ -914,8 +914,8 @@ void runtime_threads_totals(uint64_t v[9]) {
     g_unlock();
 }
 
-/* (TSword PS5 0.5.10) Two experimental switches, Settings > Performance, ultratears.cfg:
-   TOTK_FAST_WAKE=1 (Fast wake-ups): a thread that blocks on a lock, a condition or an address watches for its wake for
+/* (TSword PS5 0.5.10) Two switches, Settings > Performance, ultratears.cfg:
+   TOTK_FAST_WAKE (Fast wake-ups; on by default since 0.5.11, =0 off): a thread that blocks on a lock, a condition or an address watches for its wake for
    up to TOTK_FAST_WAKE_US (40) before it sleeps, and one that waits for a virtual core for up to TOTK_CORE_SPIN_US (20)
    - the game's frame is a chain of short hand-offs between its main thread and its workers (0.5.7's logs: the main
    thread blocked on addresses 13.4 ms a frame), and each sleep added the console's wake latency to the chain. The
@@ -926,8 +926,8 @@ void runtime_threads_totals(uint64_t v[9]) {
 static int g_fast_wake = -1, g_quick_handover = -1;
 static int fast_wake_on(void) {
     if (g_fast_wake < 0) {
-        const char *e = getenv("TOTK_FAST_WAKE");
-        g_fast_wake = e && *e == '1';
+        const char *e = getenv("TOTK_FAST_WAKE");   // (on by default since 0.5.11; =0 off)
+        g_fast_wake = !(e && *e == '0');
         fprintf(stderr, "[totk] fast wake-ups: %s (TOTK_FAST_WAKE)\n", g_fast_wake ? "on: blocked threads watch for their wake before sleeping" : "off");
     }
     return g_fast_wake;

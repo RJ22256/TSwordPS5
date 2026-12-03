@@ -48,7 +48,9 @@ TARGET_FLAGS = ['--target=x86_64-sie-ps5', '-fvisibility-nodllstorageclass=defau
 # build_game.py GAME_CFLAGS for the console: frame pointers kept (the console's crash logs walk them)
 GAME_FLAGS = ['-O2', '-g0', '-fno-strict-aliasing', '-fno-omit-frame-pointer', '-D_FILE_OFFSET_BITS=64', '-w']
 # -m elf_x86_64 first: MSYS2's ld.lld (UltraTears' deps/clang64 on Windows) links like MinGW unless told the target
+# -z keep-text-section-prefix (0.5.11): the profile's hot functions (.text.hot) in one place, before the rest
 LINK_FLAGS = ['-m', 'elf_x86_64', '-shared', '-Bsymbolic', '--hash-style=both', '-z', 'noexecstack', '-z', 'max-page-size=0x4000',
+              '-z', 'keep-text-section-prefix',
               '--build-id=none']
 DATA = ['exefs', 'romfs', 'shaders/translated.pack', 'shaders/translated', 'textures', 'fonts']
 
@@ -64,8 +66,14 @@ def text_digest(p):
 # frame 23-24.6 -> 21-22.6 ms). The lifter names the PS5's functions by the PC's layout (tools/lifter/gen.py fname), so
 # the profile's names match. Its format is the game folder's clang's (setup.py built the PC game with it); a clang that
 # cannot read it, or a Python without compression.zstd, builds without it, said so. TOTK_PGO=0: without.
+# (TSword PS5 0.5.11) With .text.hot / .text.unlikely sections, as clang gives profiled code by default: the functions
+# the training ran most are laid out together, so the hot code of a ~260 MB library fits fewer of the CPU's code-cache
+# lines and TLB pages. The PC build leaves them out (tools/build_game.py: in one executable the grouping moved the
+# runtime into the lifted code's range, which turned asynchronous preemption off); on the console the game code is a
+# library of its own, so it cannot, and that preemption is off there anyway. Not in the game code id: an export made
+# without it still fits the title.
 PGO_NAME = 'totk-1.4.3.profdata.zst'
-PGO_FLAGS = ['-mllvm', '-pgo-cold-func-opt=default', '-mllvm', '-profile-guided-section-prefix=false']
+PGO_FLAGS = ['-mllvm', '-pgo-cold-func-opt=default']
 
 
 def pgo_flags(game, build, clang, env):

@@ -66,6 +66,7 @@ const Choice k_speed[] = {{"safe", "Safe"}, {"", "Balanced"}, {"full", "Full"}};
 const Choice k_preempt[] = {{"", "Off"}, {"1", "On (experimental)"}};
 const Choice k_maxiv[] = {{"", "On (the game's)"}, {"1", "Off"}};
 const Choice k_onoff[] = {{"", "Off"}, {"1", "On (experimental)"}};
+const Choice k_onfirst[] = {{"", "On"}, {"0", "Off"}};
 const Choice k_shadow[] = {{"", "The game's (changes size)"}, {"1024", "1024"}, {"1536", "1536"}, {"2048", "2048"}};
 template <size_t N> constexpr int count(const Choice (&)[N]) { return (int)N; }
 
@@ -85,7 +86,7 @@ Setting g_set[S_COUNT] = {
     {"TOTK_ASYNC_PREEMPT", k_preempt, count(k_preempt), 0, false, 0, 0},
     {"TOTK_MAX_INTERVAL", k_maxiv, count(k_maxiv), 0, false, 0, 0},
     {"shadow_map", k_shadow, count(k_shadow), 0, false, 0, 0},
-    {"TOTK_FAST_WAKE", k_onoff, count(k_onoff), 0, false, 0, 0},
+    {"TOTK_FAST_WAKE", k_onfirst, count(k_onfirst), 0, false, 0, 0},
     {"TOTK_QUICK_HANDOVER", k_onoff, count(k_onoff), 0, false, 0, 0},
 };
 std::atomic<int> g_overlay_mode{0}, g_fg_mode{0};   // (read by other threads: the overlay, frame generation)
@@ -667,7 +668,7 @@ void page_performance(float rs) {
                "Uneven on a 60 Hz TV, smoother on a 120 Hz one. Applies at the next start.");
     choice_row(S_FASTWAKE, "Fast wake-ups", "The game passes each frame's work between its main thread and its workers "
                "many times, and each hand-off put a thread to sleep for the console to wake. On: a waiting thread watches "
-               "for its wake for a few microseconds before it sleeps, using a spare processor. Experimental: if the "
+               "for its wake for a few microseconds before it sleeps, using a spare processor. On by default; if the "
                "console freezes or it runs slower, set it off. Applies at the next start.");
     choice_row(S_HANDOVER, "Quick core hand-over", "On: a thread spinning while it waits gives its core to another after "
                "10 microseconds instead of 50, and the game's threads move between its three cores without moving to "

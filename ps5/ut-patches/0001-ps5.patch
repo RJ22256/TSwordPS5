@@ -1,6 +1,27 @@
+diff --git a/src/gfx/backend_vk.c b/src/gfx/backend_vk.c
+index e1cdb24..cdaa9c6 100644
 --- a/src/gfx/backend_vk.c
 +++ b/src/gfx/backend_vk.c
-@@ -101,7 +101,9 @@
+@@ -11,6 +11,10 @@
+ #ifndef _WIN32
+ #define _GNU_SOURCE   // sched_getaffinity
+ #include <sched.h>
++#ifdef __PROSPERO__
++#include <time.h>
++#include <unistd.h>
++#endif
+ #endif
+ #include <stdatomic.h>
+ #include <stdlib.h>
+@@ -39,6 +43,7 @@
+ 
+ static _Atomic int g_ok = -1;   // -1 not initialised, 0 no Vulkan (null behaviour), 1 ready
+ static VkSemaphore g_timeline;
++static _Atomic uint64_t g_in_submit, g_sent;   // (0.4.13) the stall report: inside the driver's submit, given to it
+ static uint64_t g_fence;                 // last submitted (submit thread; read under g_mu by others)
+ static uint64_t g_done;                  // last retired (under g_mu)
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -101,7 +106,9 @@ static pthread_rwlock_t *get_rw(vkb_rw *l) {
          rw = (pthread_rwlock_t *)calloc(1, sizeof(pthread_rwlock_t));
          pthread_rwlockattr_t a;
          pthread_rwlockattr_init(&a);
@@ -10,19 +31,139 @@
          pthread_rwlock_init(rw, &a);
          pthread_rwlockattr_destroy(&a);
          __atomic_store_n((pthread_rwlock_t **)&l->opaque, rw, __ATOMIC_RELEASE);
-@@ -3322,8 +3324,12 @@
+@@ -1421,6 +1428,8 @@ static int g_nslots, g_cur = -1;
+ static post_op *g_post;
+ static int g_npost, g_capost;
+ static uint64_t g_op_count[OP_COUNT_];
++// TSword: the draws executed so far (plain and indexed), for the [frametime] line's gameplay test (nvn/hle_nvn.c ft_frame)
++uint64_t vkb_draws_total(void) { return *(volatile uint64_t *)&g_op_count[OP_DRAW] + *(volatile uint64_t *)&g_op_count[OP_DRAW_IDX]; }
+ static int g_op_said[OP_COUNT_];
+ 
+ typedef struct job { uint64_t fence; post_op *ops; int n; int slot; uint64_t *wb; int nwb; struct job *next; struct wb_snap_s *snaps; int nsnaps;
+@@ -1782,7 +1791,47 @@ static void *retire_thread(void *unused) {
+         pthread_mutex_unlock(&g_mu);
+         VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_timeline,
+                                   .pValues = &j->fence};
++#ifdef __PROSPERO__
++        // (TSword PS5) a GPU that never finishes a submission takes the whole console with it (2026-11-13: the screen
++        // froze, the power button held to the third beep). Waited for in 1 s steps: at 3 s it is logged, at 8 s the
++        // title ends itself, the log first, while the console may still recover. TOTK_GPU_WATCHDOG=0: wait forever.
++        static int wd = -1;
++        if (wd < 0) { const char *e = getenv("TOTK_GPU_WATCHDOG"); wd = !(e && *e == '0'); }
++        VkResult r;
++        for (int waited = 0;; waited++) {
++            r = vk.vkWaitSemaphores(vkc.device, &wi, wd ? 1000000000ull : UINT64_MAX);
++            if (r != VK_TIMEOUT) break;
++            uint64_t at = 0;
++            vk.vkGetSemaphoreCounterValue(vkc.device, g_timeline, &at);
++            if (waited + 1 == 3)
++                VLOG("GPU: submission %llu (present %llu) still running after 3 s; the GPU has finished up to %llu",
++                     (unsigned long long)j->fence, (unsigned long long)j->frame, (unsigned long long)at);
++            if (waited + 1 >= 8) {
++                VLOG("GPU hang: submission %llu (present %llu) didn't finish in 8 s (finished up to %llu); the title ends "
++                     "itself before the console locks up (TOTK_GPU_WATCHDOG=0: wait)", (unsigned long long)j->fence,
++                     (unsigned long long)j->frame, (unsigned long long)at);
++                checkpoint_report();
++                LOG("FATAL: the GPU stopped at submission %llu (present %llu): ultratears.log has the details",
++                    (unsigned long long)j->fence, (unsigned long long)j->frame);
++                fflush(NULL);
++                plat_fatal_notice();
++                _exit(2);   // (not exit(): its handlers would tear Vulkan down and wait on the stopped GPU)
++            }
++        }
++        {   // a heartbeat: how far the GPU has got, every 10 s (a freeze's log says whether frames were being made)
++            static uint64_t last_ns, subs;
++            subs++;
++            struct timespec ts;
++            clock_gettime(CLOCK_MONOTONIC, &ts);
++            uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++            if (subs <= 3 || now - last_ns >= 10000000000ull) {
++                last_ns = now;
++                VLOG("GPU: %llu submissions finished, present %llu", (unsigned long long)subs, (unsigned long long)j->frame);
++            }
++        }
++#else
+         VkResult r = vk.vkWaitSemaphores(vkc.device, &wi, UINT64_MAX);
++#endif
+         if (r != VK_SUCCESS) { vk_check(r, "vkWaitSemaphores"); checkpoint_report(); die("GPU submission %llu lost", (unsigned long long)j->fence); }
+         if (totk_tl_on()) gpu_span(j->slot, j->fence);   // TOTK_TIMELINE: when the GPU ran this command buffer
+         gpu_frame(j);
+@@ -3201,9 +3250,15 @@ uint64_t mtl_sub_commit(void) {
+     pc_sync(fence);   // pool copies: the CPU's writes into the pools this submission uses
+     vkb_step_add(PK_SYNC, tps);
+     uint64_t ts0 = runtime_now_ns();
++    const char *wprev = vkb_where("waiting for the GPU queue's lock");
+     vk_queue_lock();
++    vkb_where("in the driver's vkQueueSubmit2");
++    atomic_store(&g_in_submit, fence);
+     VkResult r = vk.vkQueueSubmit2(vkc.queue, 1, &si, VK_NULL_HANDLE);
++    atomic_store(&g_in_submit, 0);
++    atomic_store(&g_sent, fence);
+     vk_queue_unlock();
++    vkb_where(wprev);
+     vkb_step_add(PK_SUBMIT, ts0);
+     if (r != VK_SUCCESS) { vk_check(r, "vkQueueSubmit2"); die("GPU submission failed"); }
+     job *j = malloc(sizeof *j);
+@@ -3321,9 +3376,13 @@ int vkb_mt_on(void) {
+             for (DWORD_PTR m = proc_mask; m; m &= m - 1) k++;
              if (k < cpus) cpus = k;
          }
- #else
++#else
 +#if defined(__PROSPERO__)
 +        int cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
-+#else
+ #else
          cpu_set_t set;
          int cpus = sched_getaffinity(0, sizeof set, &set) == 0 ? CPU_COUNT(&set) : (int)sysconf(_SC_NPROCESSORS_ONLN);
 +#endif
          if (cpus < 1) cpus = 4;
  #endif
          // Three on every machine (the player's decision, 2026-11-06, from the runs on the PC, the friend's machine and
+@@ -3788,9 +3847,12 @@ static void part_flush(void) {
+     pc_sync(g_fence + 1);   // pool copies these chunks use (each pool once a submission)
+     vkb_step_add(PK_SYNC, tps);
+     uint64_t ts0 = runtime_now_ns();
++    const char *wprev = vkb_where("waiting for the GPU queue's lock (a part)");
+     vk_queue_lock();
++    vkb_where("in the driver's vkQueueSubmit2 (a part)");
+     VkResult r = vk.vkQueueSubmit2(vkc.queue, 1, &si, VK_NULL_HANDLE);
+     vk_queue_unlock();
++    vkb_where(wprev);
+     vkb_step_add(PK_SUBMIT, ts0);
+     if (r != VK_SUCCESS) { vk_check(r, "vkQueueSubmit2 (part)"); die("GPU submission failed"); }
+     if (first) g_part_first_ns += ts0 - g_part_t0;
+@@ -4000,10 +4062,22 @@ void vkb_mt_submit(const uint64_t *h, int n) {   // after mtl_sub_begin and the
+ uint64_t mtl_last_fence(void) { return g_fence; }
+ uint64_t mtl_done(void) { pthread_mutex_lock(&g_mu); uint64_t d = g_done; pthread_mutex_unlock(&g_mu); return d; }   // completed by the GPU
+ 
++// (0.4.13) the stall report: submissions made, sent to the driver and finished, and one inside the driver's submit
++void vkb_gpu_state_line(void) {
++    pthread_mutex_lock(&g_mu);
++    uint64_t done = g_done;
++    pthread_mutex_unlock(&g_mu);
++    uint64_t in = atomic_load(&g_in_submit);
++    VLOG("GPU submissions: %llu made, %llu given to the driver, %llu finished%s%s", (unsigned long long)g_fence,
++         (unsigned long long)atomic_load(&g_sent), (unsigned long long)done, in ? "; one is inside the driver's submit call: " : "",
++         in ? "it has not returned" : "");
++    checkpoint_report();   // (with gpu_marks=1: the GPU commands it ran last)
++}
+ int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
+     pthread_mutex_lock(&g_mu);
+     if (g_done >= fence || !timeout_ns) { int ok = g_done >= fence; pthread_mutex_unlock(&g_mu); return ok; }
+     uint64_t end = timeout_ns == UINT64_MAX ? UINT64_MAX : runtime_now_ns() + timeout_ns;
++    const char *wprev = vkb_where("waiting for a GPU submission to finish (mtl_wait)");
+     while (g_done < fence) {
+         uint64_t now = runtime_now_ns();
+         if (now >= end) break;
+@@ -4017,6 +4091,7 @@ int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
+     }
+     int ok = g_done >= fence;
+     pthread_mutex_unlock(&g_mu);
++    vkb_where(wprev);
+     return ok;
+ }
+ void mtl_finish(void) { mtl_wait(g_fence, UINT64_MAX); wb_held_take(0, 1); }   // everything done: the held copy backs too
+diff --git a/src/gfx/compat/gfx_compat.h b/src/gfx/compat/gfx_compat.h
+index 1fd7a61..218a956 100644
 --- a/src/gfx/compat/gfx_compat.h
 +++ b/src/gfx/compat/gfx_compat.h
 @@ -18,12 +18,20 @@
@@ -47,7 +188,7 @@
  #include <unistd.h>
  
  uint64_t plat_now_ns(void);
-@@ -92,7 +100,7 @@
+@@ -92,7 +100,7 @@ static inline int pthread_attr_set_qos_class_np(pthread_attr_t *a, qos_class_t q
  static inline int pthread_set_qos_class_self_np(qos_class_t q, int r) { (void)q; (void)r; return 0; }
  static inline int pthread_get_qos_class_np(pthread_t t, qos_class_t *q, int *r) { (void)t; *q = QOS_CLASS_UNSPECIFIED; *r = 0; return 0; }
  
@@ -56,7 +197,7 @@
  // Linux has the POSIX calls themselves: the stand-ins below are Windows'. (They were applied on Linux too: every mmap
  // of the graphics code failed there, a physical pool's storage among them, and siglongjmp out of a fault handler left
  // SIGSEGV blocked, so the next fault would end the game; found on the first Linux run, 2026-11-01.)
-@@ -129,10 +137,13 @@
+@@ -129,10 +137,13 @@ static inline int getpagesize(void) { return 4096; }
  
  // ---- threads: macOS names only the calling thread
  static inline int gfx_setname(const char *n) { return pthread_setname_np(pthread_self(), n); }
@@ -71,6 +212,8 @@
  #include <sys/syscall.h>
  static inline int pthread_threadid_np(void *t, uint64_t *id) { (void)t; *id = (uint64_t)syscall(SYS_gettid); return 0; }
  #elif defined(_WIN32)
+diff --git a/src/gfx/compat/sys/mman.h b/src/gfx/compat/sys/mman.h
+index fd12d09..281902f 100644
 --- a/src/gfx/compat/sys/mman.h
 +++ b/src/gfx/compat/sys/mman.h
 @@ -1,7 +1,7 @@
@@ -82,6 +225,8 @@
  #include_next <sys/mman.h>
  #endif
  #include "gfx_compat.h"
+diff --git a/src/gfx/compat/sys/resource.h b/src/gfx/compat/sys/resource.h
+index e696897..32a84e2 100644
 --- a/src/gfx/compat/sys/resource.h
 +++ b/src/gfx/compat/sys/resource.h
 @@ -1,7 +1,7 @@
@@ -93,6 +238,8 @@
  #include_next <sys/resource.h>
  #endif
  #include "gfx_compat.h"
+diff --git a/src/gfx/compat/sys/ucontext.h b/src/gfx/compat/sys/ucontext.h
+index be408eb..b397cc1 100644
 --- a/src/gfx/compat/sys/ucontext.h
 +++ b/src/gfx/compat/sys/ucontext.h
 @@ -1,7 +1,7 @@
@@ -104,9 +251,34 @@
  #include_next <sys/ucontext.h>
  #endif
  #include "gfx_compat.h"
+diff --git a/src/gfx/nvn/hle_nvn.c b/src/gfx/nvn/hle_nvn.c
+index e40f5e3..23efb2d 100644
 --- a/src/gfx/nvn/hle_nvn.c
 +++ b/src/gfx/nvn/hle_nvn.c
-@@ -2550,7 +2550,7 @@
+@@ -853,7 +853,12 @@ static void cs_dump(void) {   // 每帧调一次（出图处） | Called once pe
+     int on = g_cs.on; memset(&g_cs, 0, sizeof g_cs); g_cs.on = on; g_cs.frame0 = f; pthread_mutex_unlock(&g_cs_mu);
+ }
+ static __thread uint32_t t_rec_hist[OP_COUNT_]; static __thread uint32_t t_rec_n;
+-static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) { cs_op(op, size); if (op < OP_COUNT_) t_rec_hist[op]++; } }
++/* (TSword PS5 0.5.9) t_rec_hist only for DM_NVN_RECLOG: a thread-local per recorded command was a call to
++   __emutls_get_address on the console (-femulated-tls), for a count nothing read. */
++static int reclog_limit(void);
++static int g_rec_hist_on = -1;
++static inline int rec_hist_on(void) { if (__builtin_expect(g_rec_hist_on < 0, 0)) g_rec_hist_on = reclog_limit() > 0; return g_rec_hist_on; }
++static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) { cs_op(op, size); if (op < OP_COUNT_ && __builtin_expect(rec_hist_on(), 0)) t_rec_hist[op]++; } }
+ // TOTK: records are written into a growable host buffer per command buffer, never into game command memory.
+ // Games hand the same command memory to several command buffers recording concurrently (budgeted for real NVN
+ // encodings); our records are larger and would overwrite each other there. The game's memory is accounted only.
+@@ -927,7 +932,7 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
+     o->recording = 1; o->cur = o->seg;   /* the previous recording was copied at EndRecording */
+     o->rec_start = o->cmd_used;
+     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->hw_used -= 8;   /* BEGIN/END records have no hardware equivalent */
+-    o->hw_start = o->hw_used; memset(t_rec_hist, 0, sizeof t_rec_hist);
++    o->hw_start = o->hw_used; if (rec_hist_on()) memset(t_rec_hist, 0, sizeof t_rec_hist);
+ }
+ // TOTK: an NVN command handle lives in the command buffer's control memory; games reuse command memory
+ // for later recordings while still calling earlier handles (observed: temporary command buffers sharing one
+@@ -2550,7 +2555,7 @@ int totk_drs_enabled(void) {
     and each one skipped (the first 20, then at powers of two) are logged, a skip with the owner's request (+0x678:
     status +0x28, slot +0x30, index and counters +0x34..+0x37) and the first words of the result record and the actor.
     TOTK_ABILITY_GUARD=0: the shipping code (no test). */
@@ -115,7 +287,7 @@
  /* A pointer inside the guest window can still be unmapped or released memory: every read goes through plat_safe_read
     (0, no fault, where the bytes are not readable), so the test itself cannot crash. Called only while an ability picks
     a target, so the system call per read costs nothing measurable. */
-@@ -2596,7 +2596,7 @@
+@@ -2596,7 +2601,7 @@ int totk_ability_target_ok(uint64_t owner, uint64_t result, uint64_t actor) {
      return 0;
  }
  
@@ -124,6 +296,98 @@
  static uint64_t g_frame_ctl;   // the controller's state (guest address)
  uint64_t nvn_frame_ctl(void) { return g_frame_ctl; }
  NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
+@@ -2773,6 +2778,73 @@ void nvn_gpu_recent(double *avg, double *p95, unsigned *n) {
+     qsort(v, c, sizeof *v, dcmp); *n = c; *avg = c ? s / c : -1; *p95 = c ? v[(c * 95) / 100 < c ? (c * 95) / 100 : c - 1] : -1;
+ }
+ static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
++/* TSword: the gameplay frame-time line ([frametime], on unless TOTK_FRAMETIME=0): 300 frames at a time of the game
++   drawing the world - over 1500 draws and no loading screen; the title, menus without the world and loading are left out
++   - with the time each one is on screen, the game's own work (system object +0x118, what its present-interval controller
++   reads), how often that controller held the game to 30 (interval 2 or more), the GPU's time, the game thread's
++   graphics calls, its wait for the display slot and its main thread's time on / waiting for its core. Which of them
++   fills the frame says where the frame rate goes. */
++#define FTN 300
++static struct { double fr[FTN], work[FTN], gpu[FTN], nv[FTN]; unsigned n, ngpu, nwork, held, over, skipped; double slot, on_core, core_wait, blocked;
++                uint64_t t0; unsigned char play[LFN]; uint64_t playf[LFN]; } g_ft;
++static int ft_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_FRAMETIME"); v = !(e && !strcmp(e, "0")); } return v; }
++static double ft_pct(double *v, unsigned n, unsigned p) { return n ? v[(n * p) / 100 < n ? (n * p) / 100 : n - 1] : -1; }
++static void ft_report(void) {
++    unsigned n = g_ft.n; if (!n) return;
++    double fr[FTN], wk[FTN], gp[FTN], nv[FTN], sum = 0;
++    memcpy(fr, g_ft.fr, n * sizeof *fr); memcpy(nv, g_ft.nv, n * sizeof *nv); memcpy(wk, g_ft.work, g_ft.nwork * sizeof *wk); memcpy(gp, g_ft.gpu, g_ft.ngpu * sizeof *gp);
++    for (unsigned i = 0; i < n; i++) sum += fr[i];
++    qsort(fr, n, sizeof *fr, dcmp); qsort(nv, n, sizeof *nv, dcmp); qsort(wk, g_ft.nwork, sizeof *wk, dcmp); qsort(gp, g_ft.ngpu, sizeof *gp, dcmp);
++    char work[160] = "the game's work not read", gpu[96] = "GPU not read";
++    if (g_ft.nwork) snprintf(work, sizeof work, "the game's work p50 %.1f / p90 %.1f / max %.1f ms, over 16.7 ms in %.0f%% of frames",
++                             ft_pct(wk, g_ft.nwork, 50), ft_pct(wk, g_ft.nwork, 90), wk[g_ft.nwork - 1], 100.0 * g_ft.over / g_ft.nwork);
++    if (g_ft.ngpu) snprintf(gpu, sizeof gpu, "GPU p50 %.1f / p90 %.1f ms", ft_pct(gp, g_ft.ngpu, 50), ft_pct(gp, g_ft.ngpu, 90));
++    static uint64_t yn0, yt0; uint64_t yn, yt; dm_main_yield_stats(&yn, &yt);   // the main thread's yields (polling its workers)
++    double ymsf = yt >= yt0 ? (yt - yt0) / 1e6 / (n + g_ft.skipped) : 0, ynf = yn >= yn0 ? (double)(yn - yn0) / (n + g_ft.skipped) : 0;
++    yn0 = yn; yt0 = yt;
++    LOG("[frametime] gameplay, %u frames (%u menu / loading frames left out) in %.1f s: %.1f fps, frame on screen p50 %.1f / p90 %.1f / max %.1f ms; "
++        "%s; held at 30 by the game in %.0f%% of frames; %s; graphics submit+present (the translation thread's) p50 %.1f ms; per frame: display-slot wait %.1f ms, "
++        "main thread on its core %.1f ms (yielding %.1f ms in %.0f yields), waiting for a core %.1f ms, blocked %.1f ms",
++        n, g_ft.skipped, (now_ns() - g_ft.t0) / 1e9, sum > 0 ? n * 1000.0 / sum : 0, ft_pct(fr, n, 50), ft_pct(fr, n, 90), fr[n - 1],
++        work, 100.0 * g_ft.held / n, gpu, ft_pct(nv, n, 50), g_ft.slot / n, g_ft.on_core / n, ymsf, ynf, g_ft.core_wait / n, g_ft.blocked / n);
++    { void nvn_prof_report(unsigned frames); nvn_prof_report(n + g_ft.skipped); }   // (nvn_registry.c, TOTK_NVN_PROF=1)
++    // (0.5.9) the guest threads over the same frames, the busiest first: their virtual core held, waited for, blocked
++    // by kind, wake latency (host/threads.c) - where the game's own time goes. Not twice with TOTK_STATS's own.
++    if (!dm_stats()) { void runtime_threads_report(unsigned frames); runtime_threads_report(n + g_ft.skipped); }
++    uint64_t t = now_ns();
++    unsigned char play[LFN]; uint64_t playf[LFN]; memcpy(play, g_ft.play, sizeof play); memcpy(playf, g_ft.playf, sizeof playf);
++    memset(&g_ft, 0, sizeof g_ft); g_ft.t0 = t;
++    memcpy(g_ft.play, play, sizeof play); memcpy(g_ft.playf, playf, sizeof playf);   // (frames whose GPU time is still to come)
++}
++// a frame's present (fr: since the last one, nv: the game thread's graphics calls, slot: its wait for the display slot)
++__attribute__((weak)) uint64_t vkb_draws_total(void) { return 0; }   // (backend_vk.c; 0 without it)
++static void ft_frame(uint64_t f, double fr, double nv, double slot, uint64_t draws, int loadscreen, int interval, const double thr[9]) {
++    if (!ft_on()) return;
++    {   /* the draws as the Vulkan backend executed them: mtl_stats is the null backend's (always 0) on the PS5 and Windows,
++           which counted every frame as a menu in 0.5.6. They're counted where the frames are replayed, a frame or so behind
++           the game's present: fine for telling the world (thousands a frame) from the title, menus and loading. */
++        static uint64_t prev; uint64_t t = vkb_draws_total();
++        if (t) { draws = t >= prev ? t - prev : 0; prev = t; }
++    }
++    int play = draws > 1500 && !loadscreen && fr > 0 && fr < 1000;
++    g_ft.play[f % LFN] = (unsigned char)play; g_ft.playf[f % LFN] = f;
++    if (!g_ft.t0) g_ft.t0 = now_ns();
++    if (!play) { g_ft.skipped++; return; }
++    unsigned i = g_ft.n++;
++    g_ft.fr[i] = fr; g_ft.nv[i] = nv; g_ft.slot += slot;
++    g_ft.on_core += thr[1]; g_ft.core_wait += thr[2]; g_ft.blocked += thr[3] + thr[4] + thr[5] + thr[6];
++    g_ft.held += interval >= 2;
++    if (g_game_sys) {   // (loading frames leave the frame start unset: an absolute tick, out of range)
++        double ms = *(volatile int64_t *)(uintptr_t)(g_game_sys + 0x118) / 19200.0;
++        if (ms >= 0 && ms < 1000) { g_ft.work[g_ft.nwork++] = ms; g_ft.over += ms > 16.7; }
++    }
++    if (g_ft.n >= FTN) ft_report();
++}
++// the GPU's time of frame f, 8 frames late
++static void ft_gpu(uint64_t f, double ms) {
++    if (!ft_on() || ms < 0 || g_ft.playf[f % LFN] != f || !g_ft.play[f % LFN] || g_ft.ngpu >= FTN) return;
++    g_ft.gpu[g_ft.ngpu++] = ms;
++}
+ static void tsummary(uint64_t frame) {
+     char line[1024]; size_t o = 0;
+     for (int k = 0; k < 6; k++) {
+@@ -3246,13 +3318,14 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+             for (int k = 0; k < 8; k++) r->thr[k] = th[k] >= pth[k] ? (th[k] - pth[k]) / 1e6 : 0, pth[k] = th[k];
+             r->thr[8] = th[8] / 1e6;   // (the longest wait itself, not a total)
+         }
++        ft_frame(f, fr, nv, g_acq_wait_ns / 1e6, dr - prev_draw, g_lf[f % LFN].ls, o->interval, g_lf[f % LFN].thr);   // TSword: [frametime]
+         plib = lib_; ppso = pso_;
+         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
+         trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
+         trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
+     } else atomic_store(&g_nvn_ns, 0);
+     g_acq_wait_ns = g_pq_wait_ns = 0;
+-    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
++    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; ft_gpu(f - 8, g); }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
+         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
+           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
+           // 「长」是相对近况说的：稳定跑在 30 帧（菜单 / 无窗口宿主）或持续过载时每帧都 > 20 ms，那不是长帧，不刷屏——要比近 16 帧的滑动均值高出四成才算
+diff --git a/src/gfx/nvn/nvn_dirty_win.c b/src/gfx/nvn/nvn_dirty_win.c
+index 060dffd..8d7d2f3 100644
 --- a/src/gfx/nvn/nvn_dirty_win.c
 +++ b/src/gfx/nvn/nvn_dirty_win.c
 @@ -11,6 +11,7 @@
@@ -134,7 +398,7 @@
  
  int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
  
-@@ -82,9 +83,9 @@
+@@ -82,9 +83,9 @@ static void scan_pages(range_t *r, uintptr_t a, size_t len, int count) {
          }
          atomic_fetch_add(&g_scans, 1);
          uint64_t g = n && count ? atomic_fetch_add(&g_now, 1) + 1 : 0;
@@ -147,7 +411,7 @@
          }
          atomic_fetch_add(&g_scan_pages, (uint64_t)n);
          if (n < 512) break;   // all of the range reported; with 512 there may be more: from after the last one
-@@ -95,7 +96,7 @@
+@@ -95,7 +96,7 @@ static void scan_pages(range_t *r, uintptr_t a, size_t len, int count) {
  void nvn_dirty_add_range(const void *mem, size_t size) {
      if (g_watch < 0) {   // probe once on a page inside the guest window (the main module's base)
          uint64_t p, pg;
@@ -156,6 +420,8 @@
          if (!g_watch) LOG("dirty tracking: the guest window has no write watch; every use re-uploads");
      }
      uintptr_t base = (uintptr_t)mem & ~(uintptr_t)0xfff, end = ((uintptr_t)mem + size + 0xfff) & ~(uintptr_t)0xfff;
+diff --git a/src/gfx/nvn/nvn_impl.h b/src/gfx/nvn/nvn_impl.h
+index fa1e646..8ade163 100644
 --- a/src/gfx/nvn/nvn_impl.h
 +++ b/src/gfx/nvn/nvn_impl.h
 @@ -1,41 +1,41 @@
@@ -238,6 +504,522 @@
  
  // [Windows port] nvn_registry.c
  const nvn_impl *nvn_registry_impls(unsigned *n);
+diff --git a/src/gfx/nvn/nvn_prof_wrappers.h b/src/gfx/nvn/nvn_prof_wrappers.h
+new file mode 100644
+index 0000000..8e0a7d2
+--- /dev/null
++++ b/src/gfx/nvn/nvn_prof_wrappers.h
+@@ -0,0 +1,508 @@
++// Generated for nvn_registry.c's graphics-call profile (TSword, TOTK_NVN_PROF): one wrapper per thunk slot. Do not edit.
++#define NVN_PROF_SLOTS 448
++static void P0(Cpu *c) { prof_call(0, c); }
++static void P1(Cpu *c) { prof_call(1, c); }
++static void P2(Cpu *c) { prof_call(2, c); }
++static void P3(Cpu *c) { prof_call(3, c); }
++static void P4(Cpu *c) { prof_call(4, c); }
++static void P5(Cpu *c) { prof_call(5, c); }
++static void P6(Cpu *c) { prof_call(6, c); }
++static void P7(Cpu *c) { prof_call(7, c); }
++static void P8(Cpu *c) { prof_call(8, c); }
++static void P9(Cpu *c) { prof_call(9, c); }
++static void P10(Cpu *c) { prof_call(10, c); }
++static void P11(Cpu *c) { prof_call(11, c); }
++static void P12(Cpu *c) { prof_call(12, c); }
++static void P13(Cpu *c) { prof_call(13, c); }
++static void P14(Cpu *c) { prof_call(14, c); }
++static void P15(Cpu *c) { prof_call(15, c); }
++static void P16(Cpu *c) { prof_call(16, c); }
++static void P17(Cpu *c) { prof_call(17, c); }
++static void P18(Cpu *c) { prof_call(18, c); }
++static void P19(Cpu *c) { prof_call(19, c); }
++static void P20(Cpu *c) { prof_call(20, c); }
++static void P21(Cpu *c) { prof_call(21, c); }
++static void P22(Cpu *c) { prof_call(22, c); }
++static void P23(Cpu *c) { prof_call(23, c); }
++static void P24(Cpu *c) { prof_call(24, c); }
++static void P25(Cpu *c) { prof_call(25, c); }
++static void P26(Cpu *c) { prof_call(26, c); }
++static void P27(Cpu *c) { prof_call(27, c); }
++static void P28(Cpu *c) { prof_call(28, c); }
++static void P29(Cpu *c) { prof_call(29, c); }
++static void P30(Cpu *c) { prof_call(30, c); }
++static void P31(Cpu *c) { prof_call(31, c); }
++static void P32(Cpu *c) { prof_call(32, c); }
++static void P33(Cpu *c) { prof_call(33, c); }
++static void P34(Cpu *c) { prof_call(34, c); }
++static void P35(Cpu *c) { prof_call(35, c); }
++static void P36(Cpu *c) { prof_call(36, c); }
++static void P37(Cpu *c) { prof_call(37, c); }
++static void P38(Cpu *c) { prof_call(38, c); }
++static void P39(Cpu *c) { prof_call(39, c); }
++static void P40(Cpu *c) { prof_call(40, c); }
++static void P41(Cpu *c) { prof_call(41, c); }
++static void P42(Cpu *c) { prof_call(42, c); }
++static void P43(Cpu *c) { prof_call(43, c); }
++static void P44(Cpu *c) { prof_call(44, c); }
++static void P45(Cpu *c) { prof_call(45, c); }
++static void P46(Cpu *c) { prof_call(46, c); }
++static void P47(Cpu *c) { prof_call(47, c); }
++static void P48(Cpu *c) { prof_call(48, c); }
++static void P49(Cpu *c) { prof_call(49, c); }
++static void P50(Cpu *c) { prof_call(50, c); }
++static void P51(Cpu *c) { prof_call(51, c); }
++static void P52(Cpu *c) { prof_call(52, c); }
++static void P53(Cpu *c) { prof_call(53, c); }
++static void P54(Cpu *c) { prof_call(54, c); }
++static void P55(Cpu *c) { prof_call(55, c); }
++static void P56(Cpu *c) { prof_call(56, c); }
++static void P57(Cpu *c) { prof_call(57, c); }
++static void P58(Cpu *c) { prof_call(58, c); }
++static void P59(Cpu *c) { prof_call(59, c); }
++static void P60(Cpu *c) { prof_call(60, c); }
++static void P61(Cpu *c) { prof_call(61, c); }
++static void P62(Cpu *c) { prof_call(62, c); }
++static void P63(Cpu *c) { prof_call(63, c); }
++static void P64(Cpu *c) { prof_call(64, c); }
++static void P65(Cpu *c) { prof_call(65, c); }
++static void P66(Cpu *c) { prof_call(66, c); }
++static void P67(Cpu *c) { prof_call(67, c); }
++static void P68(Cpu *c) { prof_call(68, c); }
++static void P69(Cpu *c) { prof_call(69, c); }
++static void P70(Cpu *c) { prof_call(70, c); }
++static void P71(Cpu *c) { prof_call(71, c); }
++static void P72(Cpu *c) { prof_call(72, c); }
++static void P73(Cpu *c) { prof_call(73, c); }
++static void P74(Cpu *c) { prof_call(74, c); }
++static void P75(Cpu *c) { prof_call(75, c); }
++static void P76(Cpu *c) { prof_call(76, c); }
++static void P77(Cpu *c) { prof_call(77, c); }
++static void P78(Cpu *c) { prof_call(78, c); }
++static void P79(Cpu *c) { prof_call(79, c); }
++static void P80(Cpu *c) { prof_call(80, c); }
++static void P81(Cpu *c) { prof_call(81, c); }
++static void P82(Cpu *c) { prof_call(82, c); }
++static void P83(Cpu *c) { prof_call(83, c); }
++static void P84(Cpu *c) { prof_call(84, c); }
++static void P85(Cpu *c) { prof_call(85, c); }
++static void P86(Cpu *c) { prof_call(86, c); }
++static void P87(Cpu *c) { prof_call(87, c); }
++static void P88(Cpu *c) { prof_call(88, c); }
++static void P89(Cpu *c) { prof_call(89, c); }
++static void P90(Cpu *c) { prof_call(90, c); }
++static void P91(Cpu *c) { prof_call(91, c); }
++static void P92(Cpu *c) { prof_call(92, c); }
++static void P93(Cpu *c) { prof_call(93, c); }
++static void P94(Cpu *c) { prof_call(94, c); }
++static void P95(Cpu *c) { prof_call(95, c); }
++static void P96(Cpu *c) { prof_call(96, c); }
++static void P97(Cpu *c) { prof_call(97, c); }
++static void P98(Cpu *c) { prof_call(98, c); }
++static void P99(Cpu *c) { prof_call(99, c); }
++static void P100(Cpu *c) { prof_call(100, c); }
++static void P101(Cpu *c) { prof_call(101, c); }
++static void P102(Cpu *c) { prof_call(102, c); }
++static void P103(Cpu *c) { prof_call(103, c); }
++static void P104(Cpu *c) { prof_call(104, c); }
++static void P105(Cpu *c) { prof_call(105, c); }
++static void P106(Cpu *c) { prof_call(106, c); }
++static void P107(Cpu *c) { prof_call(107, c); }
++static void P108(Cpu *c) { prof_call(108, c); }
++static void P109(Cpu *c) { prof_call(109, c); }
++static void P110(Cpu *c) { prof_call(110, c); }
++static void P111(Cpu *c) { prof_call(111, c); }
++static void P112(Cpu *c) { prof_call(112, c); }
++static void P113(Cpu *c) { prof_call(113, c); }
++static void P114(Cpu *c) { prof_call(114, c); }
++static void P115(Cpu *c) { prof_call(115, c); }
++static void P116(Cpu *c) { prof_call(116, c); }
++static void P117(Cpu *c) { prof_call(117, c); }
++static void P118(Cpu *c) { prof_call(118, c); }
++static void P119(Cpu *c) { prof_call(119, c); }
++static void P120(Cpu *c) { prof_call(120, c); }
++static void P121(Cpu *c) { prof_call(121, c); }
++static void P122(Cpu *c) { prof_call(122, c); }
++static void P123(Cpu *c) { prof_call(123, c); }
++static void P124(Cpu *c) { prof_call(124, c); }
++static void P125(Cpu *c) { prof_call(125, c); }
++static void P126(Cpu *c) { prof_call(126, c); }
++static void P127(Cpu *c) { prof_call(127, c); }
++static void P128(Cpu *c) { prof_call(128, c); }
++static void P129(Cpu *c) { prof_call(129, c); }
++static void P130(Cpu *c) { prof_call(130, c); }
++static void P131(Cpu *c) { prof_call(131, c); }
++static void P132(Cpu *c) { prof_call(132, c); }
++static void P133(Cpu *c) { prof_call(133, c); }
++static void P134(Cpu *c) { prof_call(134, c); }
++static void P135(Cpu *c) { prof_call(135, c); }
++static void P136(Cpu *c) { prof_call(136, c); }
++static void P137(Cpu *c) { prof_call(137, c); }
++static void P138(Cpu *c) { prof_call(138, c); }
++static void P139(Cpu *c) { prof_call(139, c); }
++static void P140(Cpu *c) { prof_call(140, c); }
++static void P141(Cpu *c) { prof_call(141, c); }
++static void P142(Cpu *c) { prof_call(142, c); }
++static void P143(Cpu *c) { prof_call(143, c); }
++static void P144(Cpu *c) { prof_call(144, c); }
++static void P145(Cpu *c) { prof_call(145, c); }
++static void P146(Cpu *c) { prof_call(146, c); }
++static void P147(Cpu *c) { prof_call(147, c); }
++static void P148(Cpu *c) { prof_call(148, c); }
++static void P149(Cpu *c) { prof_call(149, c); }
++static void P150(Cpu *c) { prof_call(150, c); }
++static void P151(Cpu *c) { prof_call(151, c); }
++static void P152(Cpu *c) { prof_call(152, c); }
++static void P153(Cpu *c) { prof_call(153, c); }
++static void P154(Cpu *c) { prof_call(154, c); }
++static void P155(Cpu *c) { prof_call(155, c); }
++static void P156(Cpu *c) { prof_call(156, c); }
++static void P157(Cpu *c) { prof_call(157, c); }
++static void P158(Cpu *c) { prof_call(158, c); }
++static void P159(Cpu *c) { prof_call(159, c); }
++static void P160(Cpu *c) { prof_call(160, c); }
++static void P161(Cpu *c) { prof_call(161, c); }
++static void P162(Cpu *c) { prof_call(162, c); }
++static void P163(Cpu *c) { prof_call(163, c); }
++static void P164(Cpu *c) { prof_call(164, c); }
++static void P165(Cpu *c) { prof_call(165, c); }
++static void P166(Cpu *c) { prof_call(166, c); }
++static void P167(Cpu *c) { prof_call(167, c); }
++static void P168(Cpu *c) { prof_call(168, c); }
++static void P169(Cpu *c) { prof_call(169, c); }
++static void P170(Cpu *c) { prof_call(170, c); }
++static void P171(Cpu *c) { prof_call(171, c); }
++static void P172(Cpu *c) { prof_call(172, c); }
++static void P173(Cpu *c) { prof_call(173, c); }
++static void P174(Cpu *c) { prof_call(174, c); }
++static void P175(Cpu *c) { prof_call(175, c); }
++static void P176(Cpu *c) { prof_call(176, c); }
++static void P177(Cpu *c) { prof_call(177, c); }
++static void P178(Cpu *c) { prof_call(178, c); }
++static void P179(Cpu *c) { prof_call(179, c); }
++static void P180(Cpu *c) { prof_call(180, c); }
++static void P181(Cpu *c) { prof_call(181, c); }
++static void P182(Cpu *c) { prof_call(182, c); }
++static void P183(Cpu *c) { prof_call(183, c); }
++static void P184(Cpu *c) { prof_call(184, c); }
++static void P185(Cpu *c) { prof_call(185, c); }
++static void P186(Cpu *c) { prof_call(186, c); }
++static void P187(Cpu *c) { prof_call(187, c); }
++static void P188(Cpu *c) { prof_call(188, c); }
++static void P189(Cpu *c) { prof_call(189, c); }
++static void P190(Cpu *c) { prof_call(190, c); }
++static void P191(Cpu *c) { prof_call(191, c); }
++static void P192(Cpu *c) { prof_call(192, c); }
++static void P193(Cpu *c) { prof_call(193, c); }
++static void P194(Cpu *c) { prof_call(194, c); }
++static void P195(Cpu *c) { prof_call(195, c); }
++static void P196(Cpu *c) { prof_call(196, c); }
++static void P197(Cpu *c) { prof_call(197, c); }
++static void P198(Cpu *c) { prof_call(198, c); }
++static void P199(Cpu *c) { prof_call(199, c); }
++static void P200(Cpu *c) { prof_call(200, c); }
++static void P201(Cpu *c) { prof_call(201, c); }
++static void P202(Cpu *c) { prof_call(202, c); }
++static void P203(Cpu *c) { prof_call(203, c); }
++static void P204(Cpu *c) { prof_call(204, c); }
++static void P205(Cpu *c) { prof_call(205, c); }
++static void P206(Cpu *c) { prof_call(206, c); }
++static void P207(Cpu *c) { prof_call(207, c); }
++static void P208(Cpu *c) { prof_call(208, c); }
++static void P209(Cpu *c) { prof_call(209, c); }
++static void P210(Cpu *c) { prof_call(210, c); }
++static void P211(Cpu *c) { prof_call(211, c); }
++static void P212(Cpu *c) { prof_call(212, c); }
++static void P213(Cpu *c) { prof_call(213, c); }
++static void P214(Cpu *c) { prof_call(214, c); }
++static void P215(Cpu *c) { prof_call(215, c); }
++static void P216(Cpu *c) { prof_call(216, c); }
++static void P217(Cpu *c) { prof_call(217, c); }
++static void P218(Cpu *c) { prof_call(218, c); }
++static void P219(Cpu *c) { prof_call(219, c); }
++static void P220(Cpu *c) { prof_call(220, c); }
++static void P221(Cpu *c) { prof_call(221, c); }
++static void P222(Cpu *c) { prof_call(222, c); }
++static void P223(Cpu *c) { prof_call(223, c); }
++static void P224(Cpu *c) { prof_call(224, c); }
++static void P225(Cpu *c) { prof_call(225, c); }
++static void P226(Cpu *c) { prof_call(226, c); }
++static void P227(Cpu *c) { prof_call(227, c); }
++static void P228(Cpu *c) { prof_call(228, c); }
++static void P229(Cpu *c) { prof_call(229, c); }
++static void P230(Cpu *c) { prof_call(230, c); }
++static void P231(Cpu *c) { prof_call(231, c); }
++static void P232(Cpu *c) { prof_call(232, c); }
++static void P233(Cpu *c) { prof_call(233, c); }
++static void P234(Cpu *c) { prof_call(234, c); }
++static void P235(Cpu *c) { prof_call(235, c); }
++static void P236(Cpu *c) { prof_call(236, c); }
++static void P237(Cpu *c) { prof_call(237, c); }
++static void P238(Cpu *c) { prof_call(238, c); }
++static void P239(Cpu *c) { prof_call(239, c); }
++static void P240(Cpu *c) { prof_call(240, c); }
++static void P241(Cpu *c) { prof_call(241, c); }
++static void P242(Cpu *c) { prof_call(242, c); }
++static void P243(Cpu *c) { prof_call(243, c); }
++static void P244(Cpu *c) { prof_call(244, c); }
++static void P245(Cpu *c) { prof_call(245, c); }
++static void P246(Cpu *c) { prof_call(246, c); }
++static void P247(Cpu *c) { prof_call(247, c); }
++static void P248(Cpu *c) { prof_call(248, c); }
++static void P249(Cpu *c) { prof_call(249, c); }
++static void P250(Cpu *c) { prof_call(250, c); }
++static void P251(Cpu *c) { prof_call(251, c); }
++static void P252(Cpu *c) { prof_call(252, c); }
++static void P253(Cpu *c) { prof_call(253, c); }
++static void P254(Cpu *c) { prof_call(254, c); }
++static void P255(Cpu *c) { prof_call(255, c); }
++static void P256(Cpu *c) { prof_call(256, c); }
++static void P257(Cpu *c) { prof_call(257, c); }
++static void P258(Cpu *c) { prof_call(258, c); }
++static void P259(Cpu *c) { prof_call(259, c); }
++static void P260(Cpu *c) { prof_call(260, c); }
++static void P261(Cpu *c) { prof_call(261, c); }
++static void P262(Cpu *c) { prof_call(262, c); }
++static void P263(Cpu *c) { prof_call(263, c); }
++static void P264(Cpu *c) { prof_call(264, c); }
++static void P265(Cpu *c) { prof_call(265, c); }
++static void P266(Cpu *c) { prof_call(266, c); }
++static void P267(Cpu *c) { prof_call(267, c); }
++static void P268(Cpu *c) { prof_call(268, c); }
++static void P269(Cpu *c) { prof_call(269, c); }
++static void P270(Cpu *c) { prof_call(270, c); }
++static void P271(Cpu *c) { prof_call(271, c); }
++static void P272(Cpu *c) { prof_call(272, c); }
++static void P273(Cpu *c) { prof_call(273, c); }
++static void P274(Cpu *c) { prof_call(274, c); }
++static void P275(Cpu *c) { prof_call(275, c); }
++static void P276(Cpu *c) { prof_call(276, c); }
++static void P277(Cpu *c) { prof_call(277, c); }
++static void P278(Cpu *c) { prof_call(278, c); }
++static void P279(Cpu *c) { prof_call(279, c); }
++static void P280(Cpu *c) { prof_call(280, c); }
++static void P281(Cpu *c) { prof_call(281, c); }
++static void P282(Cpu *c) { prof_call(282, c); }
++static void P283(Cpu *c) { prof_call(283, c); }
++static void P284(Cpu *c) { prof_call(284, c); }
++static void P285(Cpu *c) { prof_call(285, c); }
++static void P286(Cpu *c) { prof_call(286, c); }
++static void P287(Cpu *c) { prof_call(287, c); }
++static void P288(Cpu *c) { prof_call(288, c); }
++static void P289(Cpu *c) { prof_call(289, c); }
++static void P290(Cpu *c) { prof_call(290, c); }
++static void P291(Cpu *c) { prof_call(291, c); }
++static void P292(Cpu *c) { prof_call(292, c); }
++static void P293(Cpu *c) { prof_call(293, c); }
++static void P294(Cpu *c) { prof_call(294, c); }
++static void P295(Cpu *c) { prof_call(295, c); }
++static void P296(Cpu *c) { prof_call(296, c); }
++static void P297(Cpu *c) { prof_call(297, c); }
++static void P298(Cpu *c) { prof_call(298, c); }
++static void P299(Cpu *c) { prof_call(299, c); }
++static void P300(Cpu *c) { prof_call(300, c); }
++static void P301(Cpu *c) { prof_call(301, c); }
++static void P302(Cpu *c) { prof_call(302, c); }
++static void P303(Cpu *c) { prof_call(303, c); }
++static void P304(Cpu *c) { prof_call(304, c); }
++static void P305(Cpu *c) { prof_call(305, c); }
++static void P306(Cpu *c) { prof_call(306, c); }
++static void P307(Cpu *c) { prof_call(307, c); }
++static void P308(Cpu *c) { prof_call(308, c); }
++static void P309(Cpu *c) { prof_call(309, c); }
++static void P310(Cpu *c) { prof_call(310, c); }
++static void P311(Cpu *c) { prof_call(311, c); }
++static void P312(Cpu *c) { prof_call(312, c); }
++static void P313(Cpu *c) { prof_call(313, c); }
++static void P314(Cpu *c) { prof_call(314, c); }
++static void P315(Cpu *c) { prof_call(315, c); }
++static void P316(Cpu *c) { prof_call(316, c); }
++static void P317(Cpu *c) { prof_call(317, c); }
++static void P318(Cpu *c) { prof_call(318, c); }
++static void P319(Cpu *c) { prof_call(319, c); }
++static void P320(Cpu *c) { prof_call(320, c); }
++static void P321(Cpu *c) { prof_call(321, c); }
++static void P322(Cpu *c) { prof_call(322, c); }
++static void P323(Cpu *c) { prof_call(323, c); }
++static void P324(Cpu *c) { prof_call(324, c); }
++static void P325(Cpu *c) { prof_call(325, c); }
++static void P326(Cpu *c) { prof_call(326, c); }
++static void P327(Cpu *c) { prof_call(327, c); }
++static void P328(Cpu *c) { prof_call(328, c); }
++static void P329(Cpu *c) { prof_call(329, c); }
++static void P330(Cpu *c) { prof_call(330, c); }
++static void P331(Cpu *c) { prof_call(331, c); }
++static void P332(Cpu *c) { prof_call(332, c); }
++static void P333(Cpu *c) { prof_call(333, c); }
++static void P334(Cpu *c) { prof_call(334, c); }
++static void P335(Cpu *c) { prof_call(335, c); }
++static void P336(Cpu *c) { prof_call(336, c); }
++static void P337(Cpu *c) { prof_call(337, c); }
++static void P338(Cpu *c) { prof_call(338, c); }
++static void P339(Cpu *c) { prof_call(339, c); }
++static void P340(Cpu *c) { prof_call(340, c); }
++static void P341(Cpu *c) { prof_call(341, c); }
++static void P342(Cpu *c) { prof_call(342, c); }
++static void P343(Cpu *c) { prof_call(343, c); }
++static void P344(Cpu *c) { prof_call(344, c); }
++static void P345(Cpu *c) { prof_call(345, c); }
++static void P346(Cpu *c) { prof_call(346, c); }
++static void P347(Cpu *c) { prof_call(347, c); }
++static void P348(Cpu *c) { prof_call(348, c); }
++static void P349(Cpu *c) { prof_call(349, c); }
++static void P350(Cpu *c) { prof_call(350, c); }
++static void P351(Cpu *c) { prof_call(351, c); }
++static void P352(Cpu *c) { prof_call(352, c); }
++static void P353(Cpu *c) { prof_call(353, c); }
++static void P354(Cpu *c) { prof_call(354, c); }
++static void P355(Cpu *c) { prof_call(355, c); }
++static void P356(Cpu *c) { prof_call(356, c); }
++static void P357(Cpu *c) { prof_call(357, c); }
++static void P358(Cpu *c) { prof_call(358, c); }
++static void P359(Cpu *c) { prof_call(359, c); }
++static void P360(Cpu *c) { prof_call(360, c); }
++static void P361(Cpu *c) { prof_call(361, c); }
++static void P362(Cpu *c) { prof_call(362, c); }
++static void P363(Cpu *c) { prof_call(363, c); }
++static void P364(Cpu *c) { prof_call(364, c); }
++static void P365(Cpu *c) { prof_call(365, c); }
++static void P366(Cpu *c) { prof_call(366, c); }
++static void P367(Cpu *c) { prof_call(367, c); }
++static void P368(Cpu *c) { prof_call(368, c); }
++static void P369(Cpu *c) { prof_call(369, c); }
++static void P370(Cpu *c) { prof_call(370, c); }
++static void P371(Cpu *c) { prof_call(371, c); }
++static void P372(Cpu *c) { prof_call(372, c); }
++static void P373(Cpu *c) { prof_call(373, c); }
++static void P374(Cpu *c) { prof_call(374, c); }
++static void P375(Cpu *c) { prof_call(375, c); }
++static void P376(Cpu *c) { prof_call(376, c); }
++static void P377(Cpu *c) { prof_call(377, c); }
++static void P378(Cpu *c) { prof_call(378, c); }
++static void P379(Cpu *c) { prof_call(379, c); }
++static void P380(Cpu *c) { prof_call(380, c); }
++static void P381(Cpu *c) { prof_call(381, c); }
++static void P382(Cpu *c) { prof_call(382, c); }
++static void P383(Cpu *c) { prof_call(383, c); }
++static void P384(Cpu *c) { prof_call(384, c); }
++static void P385(Cpu *c) { prof_call(385, c); }
++static void P386(Cpu *c) { prof_call(386, c); }
++static void P387(Cpu *c) { prof_call(387, c); }
++static void P388(Cpu *c) { prof_call(388, c); }
++static void P389(Cpu *c) { prof_call(389, c); }
++static void P390(Cpu *c) { prof_call(390, c); }
++static void P391(Cpu *c) { prof_call(391, c); }
++static void P392(Cpu *c) { prof_call(392, c); }
++static void P393(Cpu *c) { prof_call(393, c); }
++static void P394(Cpu *c) { prof_call(394, c); }
++static void P395(Cpu *c) { prof_call(395, c); }
++static void P396(Cpu *c) { prof_call(396, c); }
++static void P397(Cpu *c) { prof_call(397, c); }
++static void P398(Cpu *c) { prof_call(398, c); }
++static void P399(Cpu *c) { prof_call(399, c); }
++static void P400(Cpu *c) { prof_call(400, c); }
++static void P401(Cpu *c) { prof_call(401, c); }
++static void P402(Cpu *c) { prof_call(402, c); }
++static void P403(Cpu *c) { prof_call(403, c); }
++static void P404(Cpu *c) { prof_call(404, c); }
++static void P405(Cpu *c) { prof_call(405, c); }
++static void P406(Cpu *c) { prof_call(406, c); }
++static void P407(Cpu *c) { prof_call(407, c); }
++static void P408(Cpu *c) { prof_call(408, c); }
++static void P409(Cpu *c) { prof_call(409, c); }
++static void P410(Cpu *c) { prof_call(410, c); }
++static void P411(Cpu *c) { prof_call(411, c); }
++static void P412(Cpu *c) { prof_call(412, c); }
++static void P413(Cpu *c) { prof_call(413, c); }
++static void P414(Cpu *c) { prof_call(414, c); }
++static void P415(Cpu *c) { prof_call(415, c); }
++static void P416(Cpu *c) { prof_call(416, c); }
++static void P417(Cpu *c) { prof_call(417, c); }
++static void P418(Cpu *c) { prof_call(418, c); }
++static void P419(Cpu *c) { prof_call(419, c); }
++static void P420(Cpu *c) { prof_call(420, c); }
++static void P421(Cpu *c) { prof_call(421, c); }
++static void P422(Cpu *c) { prof_call(422, c); }
++static void P423(Cpu *c) { prof_call(423, c); }
++static void P424(Cpu *c) { prof_call(424, c); }
++static void P425(Cpu *c) { prof_call(425, c); }
++static void P426(Cpu *c) { prof_call(426, c); }
++static void P427(Cpu *c) { prof_call(427, c); }
++static void P428(Cpu *c) { prof_call(428, c); }
++static void P429(Cpu *c) { prof_call(429, c); }
++static void P430(Cpu *c) { prof_call(430, c); }
++static void P431(Cpu *c) { prof_call(431, c); }
++static void P432(Cpu *c) { prof_call(432, c); }
++static void P433(Cpu *c) { prof_call(433, c); }
++static void P434(Cpu *c) { prof_call(434, c); }
++static void P435(Cpu *c) { prof_call(435, c); }
++static void P436(Cpu *c) { prof_call(436, c); }
++static void P437(Cpu *c) { prof_call(437, c); }
++static void P438(Cpu *c) { prof_call(438, c); }
++static void P439(Cpu *c) { prof_call(439, c); }
++static void P440(Cpu *c) { prof_call(440, c); }
++static void P441(Cpu *c) { prof_call(441, c); }
++static void P442(Cpu *c) { prof_call(442, c); }
++static void P443(Cpu *c) { prof_call(443, c); }
++static void P444(Cpu *c) { prof_call(444, c); }
++static void P445(Cpu *c) { prof_call(445, c); }
++static void P446(Cpu *c) { prof_call(446, c); }
++static void P447(Cpu *c) { prof_call(447, c); }
++static const HostFn g_prof_wrap[NVN_PROF_SLOTS] = {
++    P0, P1, P2, P3, P4, P5, P6, P7,
++    P8, P9, P10, P11, P12, P13, P14, P15,
++    P16, P17, P18, P19, P20, P21, P22, P23,
++    P24, P25, P26, P27, P28, P29, P30, P31,
++    P32, P33, P34, P35, P36, P37, P38, P39,
++    P40, P41, P42, P43, P44, P45, P46, P47,
++    P48, P49, P50, P51, P52, P53, P54, P55,
++    P56, P57, P58, P59, P60, P61, P62, P63,
++    P64, P65, P66, P67, P68, P69, P70, P71,
++    P72, P73, P74, P75, P76, P77, P78, P79,
++    P80, P81, P82, P83, P84, P85, P86, P87,
++    P88, P89, P90, P91, P92, P93, P94, P95,
++    P96, P97, P98, P99, P100, P101, P102, P103,
++    P104, P105, P106, P107, P108, P109, P110, P111,
++    P112, P113, P114, P115, P116, P117, P118, P119,
++    P120, P121, P122, P123, P124, P125, P126, P127,
++    P128, P129, P130, P131, P132, P133, P134, P135,
++    P136, P137, P138, P139, P140, P141, P142, P143,
++    P144, P145, P146, P147, P148, P149, P150, P151,
++    P152, P153, P154, P155, P156, P157, P158, P159,
++    P160, P161, P162, P163, P164, P165, P166, P167,
++    P168, P169, P170, P171, P172, P173, P174, P175,
++    P176, P177, P178, P179, P180, P181, P182, P183,
++    P184, P185, P186, P187, P188, P189, P190, P191,
++    P192, P193, P194, P195, P196, P197, P198, P199,
++    P200, P201, P202, P203, P204, P205, P206, P207,
++    P208, P209, P210, P211, P212, P213, P214, P215,
++    P216, P217, P218, P219, P220, P221, P222, P223,
++    P224, P225, P226, P227, P228, P229, P230, P231,
++    P232, P233, P234, P235, P236, P237, P238, P239,
++    P240, P241, P242, P243, P244, P245, P246, P247,
++    P248, P249, P250, P251, P252, P253, P254, P255,
++    P256, P257, P258, P259, P260, P261, P262, P263,
++    P264, P265, P266, P267, P268, P269, P270, P271,
++    P272, P273, P274, P275, P276, P277, P278, P279,
++    P280, P281, P282, P283, P284, P285, P286, P287,
++    P288, P289, P290, P291, P292, P293, P294, P295,
++    P296, P297, P298, P299, P300, P301, P302, P303,
++    P304, P305, P306, P307, P308, P309, P310, P311,
++    P312, P313, P314, P315, P316, P317, P318, P319,
++    P320, P321, P322, P323, P324, P325, P326, P327,
++    P328, P329, P330, P331, P332, P333, P334, P335,
++    P336, P337, P338, P339, P340, P341, P342, P343,
++    P344, P345, P346, P347, P348, P349, P350, P351,
++    P352, P353, P354, P355, P356, P357, P358, P359,
++    P360, P361, P362, P363, P364, P365, P366, P367,
++    P368, P369, P370, P371, P372, P373, P374, P375,
++    P376, P377, P378, P379, P380, P381, P382, P383,
++    P384, P385, P386, P387, P388, P389, P390, P391,
++    P392, P393, P394, P395, P396, P397, P398, P399,
++    P400, P401, P402, P403, P404, P405, P406, P407,
++    P408, P409, P410, P411, P412, P413, P414, P415,
++    P416, P417, P418, P419, P420, P421, P422, P423,
++    P424, P425, P426, P427, P428, P429, P430, P431,
++    P432, P433, P434, P435, P436, P437, P438, P439,
++    P440, P441, P442, P443, P444, P445, P446, P447,
++};
+diff --git a/src/gfx/nvn/nvn_registry.c b/src/gfx/nvn/nvn_registry.c
+index 3c6092a..77dae72 100644
 --- a/src/gfx/nvn/nvn_registry.c
 +++ b/src/gfx/nvn/nvn_registry.c
 @@ -5,7 +5,7 @@
@@ -249,6 +1031,89 @@
  // ELF: the linker gives every section named as a C identifier __start_<name> / __stop_<name> (nvn_impl.h). A PE grouped
  // section's "$" order means nothing to it: with the Windows markers the registry came out empty and the game stopped at
  // its first NVN call ("NVN registry"; the first start on a Steam Deck, 2026-11-01).
+@@ -51,9 +51,79 @@ static void nvn_nop_thunk(Cpu *c) { (void)c; }
+ 
+ // The guest address for an NVN name: its thunk's, an empty function for the GPU-only commands the null device ignores
+ // (hle_nvn.c g_nops), or a host stub that stops the game naming it when it is called.
++/* TSword: the graphics-call profile (TOTK_NVN_PROF=1). Each NVN thunk the game is given goes through a wrapper that times
++   the call with the CPU's time-stamp counter (a clock read per call would cost more than many of the calls), on the
++   game's main thread apart from its other threads. nvn_prof_report (from the [frametime] line, nvn/hle_nvn.c) logs the
++   functions that took the most time per frame. (MacNativeGames' DM_NVN_PROF wraps the implementations in assembly, not
++   ported; this wraps the thunks instead.) */
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#if defined(__x86_64__)
++#include <x86intrin.h>
++static inline uint64_t prof_tick(void) { return __rdtsc(); }
++#else
++static inline uint64_t prof_tick(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
++#endif
++__attribute__((weak)) int runtime_on_main_thread(void) { return 0; }   // (host/threads.c)
++static HostFn g_prof_real[448];
++static const char *g_prof_name[448];
++static uint64_t g_prof_main_t[448], g_prof_main_n[448];   // (written by the main thread alone)
++static _Atomic uint64_t g_prof_other_t[448], g_prof_other_n[448];
++static unsigned g_prof_used;
++static void prof_call(unsigned i, Cpu *c) {
++    uint64_t t0 = prof_tick();
++    g_prof_real[i](c);
++    uint64_t d = prof_tick() - t0;
++    if (runtime_on_main_thread()) { g_prof_main_t[i] += d; g_prof_main_n[i]++; }
++    else { atomic_fetch_add_explicit(&g_prof_other_t[i], d, memory_order_relaxed); atomic_fetch_add_explicit(&g_prof_other_n[i], 1, memory_order_relaxed); }
++}
++#include "nvn_prof_wrappers.h"
++// (on in TSword 0.5.8, the test build; off since 0.5.9 - two counter reads around every NVN call: TOTK_NVN_PROF=1 on)
++static int prof_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_NVN_PROF"); v = e && *e == '1'; } return v; }
++static uint64_t prof_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
++static HostFn prof_wrap(const char *name, HostFn fn) {
++    if (!prof_on() || g_prof_used >= NVN_PROF_SLOTS) return fn;
++    unsigned i = g_prof_used++;
++    g_prof_real[i] = fn; g_prof_name[i] = name;
++    if (i == 0) LOG("[nvnprof] the graphics calls are timed (TOTK_NVN_PROF=1): a [nvnprof] line with each [frametime] line");
++    return g_prof_wrap[i];
++}
++// the window since the last report, over `frames` presents: the calls' time on the main thread and the others, and the
++// functions that took the most (ms a frame, calls a frame, the main thread's share)
++void nvn_prof_report(unsigned frames) {
++    static uint64_t tick0, ns0;
++    static double tsc_ms;   // ms a tick: measured against the clock between reports (the first one assumes 1.6 GHz)
++    if (!prof_on() || !g_prof_used || !frames) return;
++    uint64_t tk = prof_tick(), ns = prof_now_ns();
++    if (tick0 && tk > tick0 && ns > ns0 + 100000000ull) tsc_ms = (double)(ns - ns0) / 1e6 / (double)(tk - tick0);
++    if (tsc_ms <= 0) tsc_ms = 1.0 / 1.6e6;
++    tick0 = tk; ns0 = ns;
++    static double mt[448], ot[448], mn[448], on[448];   // this window's snapshot, the counters cleared
++    double main_all = 0, other_all = 0, calls_m = 0, calls_o = 0;
++    for (unsigned i = 0; i < g_prof_used; i++) {
++        mt[i] = (double)g_prof_main_t[i]; mn[i] = (double)g_prof_main_n[i]; g_prof_main_t[i] = g_prof_main_n[i] = 0;
++        ot[i] = (double)atomic_exchange(&g_prof_other_t[i], 0); on[i] = (double)atomic_exchange(&g_prof_other_n[i], 0);
++        main_all += mt[i]; other_all += ot[i]; calls_m += mn[i]; calls_o += on[i];
++    }
++    char line[1400]; size_t o = 0; line[0] = 0;
++    for (int k = 0; k < 12; k++) {
++        unsigned best = 0; double bt = -1;
++        for (unsigned i = 0; i < g_prof_used; i++) if (mt[i] + ot[i] > bt) bt = mt[i] + ot[i], best = i;
++        if (bt <= 0) break;
++        int w = snprintf(line + o, sizeof line - o, "%s %s %.2f ms (%.0f calls, %.0f%% on main)", k ? ";" : "", g_prof_name[best] + 3,
++                         bt * tsc_ms / frames, (mn[best] + on[best]) / frames, 100.0 * mt[best] / bt);
++        if (w < 0 || (size_t)w >= sizeof line - o) break;
++        o += (size_t)w; mt[best] = ot[best] = 0;
++    }
++    LOG("[nvnprof] graphics calls a frame: main thread %.2f ms (%.0f calls), other game threads %.2f ms (%.0f calls); the most:%s",
++        main_all * tsc_ms / frames, calls_m / frames, other_all * tsc_ms / frames, calls_o / frames, line);
++}
++
+ uint64_t nvn_registry_guest_address(const char *name) {
+     for (unsigned i = 0; i < nvn_thunk_count; i++)
+-        if (!strcmp(nvn_thunks[i].name, name)) return hle_register(nvn_thunks[i].name, nvn_thunks[i].fn);
++        if (!strcmp(nvn_thunks[i].name, name)) return hle_register(nvn_thunks[i].name, prof_wrap(nvn_thunks[i].name, nvn_thunks[i].fn));
+     if (nvn_nop_name(name)) return hle_register(name, nvn_nop_thunk);
+     return hle_register(name, NULL);
+ }
+diff --git a/src/gfx/nvn/totk_timeline_win.c b/src/gfx/nvn/totk_timeline_win.c
+index d67c873..f8681fd 100644
 --- a/src/gfx/nvn/totk_timeline_win.c
 +++ b/src/gfx/nvn/totk_timeline_win.c
 @@ -1,5 +1,8 @@
@@ -261,9 +1126,112 @@
  #include <unistd.h>
  #include <sys/syscall.h>
  static inline uint32_t GetCurrentThreadId(void) {
+diff --git a/src/gfx/vkb_bc7.c b/src/gfx/vkb_bc7.c
+index 04efd41..9a03203 100644
+--- a/src/gfx/vkb_bc7.c
++++ b/src/gfx/vkb_bc7.c
+@@ -116,7 +116,11 @@ static int open_files(void) {   // g_mu held
+ #else
+     const void *plat_map_file(const char *path, uint64_t len, uint64_t *size);   // platform/linux.c (mmap: not reachable here)
+     uint64_t mapped_size;
++#ifdef __PROSPERO__
++    (void)mapped_size;   // (0.4.15) read, not mapped, on the console: page faults on the USB drive could not be interrupted
++#else
+     if (pack_size > 0) g_map = plat_map_file(path, (uint64_t)pack_size, &mapped_size);
++#endif
+ #endif
+     if (g_map) g_map_size = (uint64_t)pack_size;
+     VLOG("BC7 cache %s: %zu surfaces, %.1f MiB%s", d, g_n, pack_size / 1048576.0, g_map ? " (mapped)" : "");
+diff --git a/src/gfx/vkb_desc.c b/src/gfx/vkb_desc.c
+index 6b92390..c58bac7 100644
+--- a/src/gfx/vkb_desc.c
++++ b/src/gfx/vkb_desc.c
+@@ -22,7 +22,14 @@ int vkb_db_on(void) {
+     static int v = -1;
+     if (v < 0) {
+         const char *e = getenv("TOTK_VK_DESCRIPTOR_SETS");
++#ifdef __PROSPERO__
++        // (TSword PS5) descriptor sets unless TOTK_VK_DESCRIPTOR_SETS=0: the console's RADV has run WSword on sets for
++        // months; its descriptor buffers had never drawn a frame, and the first run froze the console at the first
++        // frames (2026-11-13). Same picture either way.
++        v = vkc.has_descriptor_buffer && e && *e == '0';
++#else
+         v = vkc.has_descriptor_buffer && !(e && *e && *e != '0');
++#endif
+         VLOG("descriptors: %s", v ? "descriptor buffers" : "descriptor sets");
+     }
+     return v;
+diff --git a/src/gfx/vkb_lock.h b/src/gfx/vkb_lock.h
+index d077e01..bced90d 100644
+--- a/src/gfx/vkb_lock.h
++++ b/src/gfx/vkb_lock.h
+@@ -19,10 +19,16 @@ static inline void vkb_step_add(int kind, uint64_t t0) {
+     atomic_fetch_add_explicit(&vkb_step_ns[kind], runtime_now_ns() - t0, memory_order_relaxed);
+     atomic_fetch_add_explicit(&vkb_step_n[kind], 1, memory_order_relaxed);
+ }
++// host/threads.c (0.4.13): where in a host call this thread is, for the stall report (absent from tools: nothing)
++__attribute__((weak)) const char *runtime_thread_where(const char *what);
++static inline const char *vkb_where(const char *what) { return runtime_thread_where ? runtime_thread_where(what) : NULL; }
+ static inline void vkb_lock(pthread_mutex_t *m, int kind) {
+     if (!pthread_mutex_trylock(m)) return;
+     uint64_t t0 = runtime_now_ns();
++    static const char *const names[] = {"waiting for the texture registry's lock", "waiting for the images' lock", "waiting for the pools' lock"};
++    const char *wprev = vkb_where(kind >= 0 && kind < 3 ? names[kind] : "waiting for a replayer lock");
+     pthread_mutex_lock(m);
++    vkb_where(wprev);
+     atomic_fetch_add_explicit(&vkb_lock_wait_ns[kind], runtime_now_ns() - t0, memory_order_relaxed);
+     atomic_fetch_add_explicit(&vkb_lock_waits[kind], 1, memory_order_relaxed);
+ }
+diff --git a/src/gfx/vkb_shader.c b/src/gfx/vkb_shader.c
+index 5a3418d..4154d61 100644
 --- a/src/gfx/vkb_shader.c
 +++ b/src/gfx/vkb_shader.c
-@@ -1085,8 +1085,10 @@
+@@ -327,6 +327,21 @@ static size_t drop_cull_distance(uint32_t *w, size_t n) {
+ // ---- shader objects: from the driver's binary on disk when there is one (vkb_shbin.c), else compiled from SPIR-V
+ // and its binary kept
+ static _Atomic uint64_t g_from_bin, g_from_spv, g_bin_refused, g_obj_live, g_obj_destroyed;
++#ifdef __PROSPERO__
++static _Atomic uint64_t g_compiling_since, g_spv_ns, g_spv_max_ns, g_progress_at;
++static char g_compiling_key[17];
++// One line every 2 s while shaders are being compiled (and from the stall report, any time)
++void vkb_shader_progress_line(int force) {
++    uint64_t now = runtime_now_ns(), at = atomic_load(&g_progress_at), since = atomic_load(&g_compiling_since);
++    if (!force && (now - at < 2000000000ull || !atomic_compare_exchange_strong(&g_progress_at, &at, now))) return;
++    uint64_t n = atomic_load(&g_from_spv);
++    VLOG("shaders: %llu compiled by the driver this run (%.1f s in all, the longest %.1f s), %llu from saved binaries%s%s%s",
++         (unsigned long long)n, atomic_load(&g_spv_ns) / 1e9, atomic_load(&g_spv_max_ns) / 1e9,
++         (unsigned long long)atomic_load(&g_from_bin), since ? "; compiling " : "", since ? g_compiling_key : "",
++         since ? (now - since > 1000000000ull ? " now (over a second)" : " now") : "");
++}
++static void shader_progress(uint64_t dt, int force) { (void)dt; vkb_shader_progress_line(force); }
++#endif
+ static VkResult make_object(const char *key, const vkb_shbin_variant *v, VkShaderStageFlagBits stage, const uint32_t *spv,
+                             size_t bytes, VkShaderEXT *obj) {
+     VkDescriptorSetLayout layouts[2];
+@@ -351,7 +366,22 @@ static VkResult make_object(const char *key, const vkb_shbin_variant *v, VkShade
+         vkb_shbin_drop(key, v);   // refused (VK_INCOMPATIBLE_SHADER_BINARY_EXT): compiled again below and kept anew
+         atomic_fetch_add(&g_bin_refused, 1);
+     }
++#ifdef __PROSPERO__
++    // (TSword PS5 0.4.8) the console has no compiled binaries until it has made them: the first frames compile every
++    // shader they draw with, and nothing said so - a long black screen looked like a freeze. The log says how far it is.
++    uint64_t c0 = runtime_now_ns();
++    atomic_store(&g_compiling_since, c0);
++    if (key) { strncpy(g_compiling_key, key, 16); g_compiling_key[16] = 0; }
++    VkResult r = vk.vkCreateShadersEXT(vkc.device, 1, &ci, NULL, obj);
++    atomic_store(&g_compiling_since, 0);
++    uint64_t dt = runtime_now_ns() - c0;
++    atomic_fetch_add(&g_spv_ns, dt);
++    if (dt > atomic_load(&g_spv_max_ns)) atomic_store(&g_spv_max_ns, dt);
++    if (dt > 2000000000ull) VLOG("shader %.16s: the driver took %.1f s to compile it", key ? key : "?", dt / 1e9);
++    if (r == VK_SUCCESS) shader_progress(dt, 0);
++#else
+     VkResult r = vk.vkCreateShadersEXT(vkc.device, 1, &ci, NULL, obj);
++#endif
+     if (r != VK_SUCCESS) return r;
+     atomic_fetch_add(&g_from_spv, 1);
+     atomic_fetch_add(&g_obj_live, 1);
+@@ -1085,8 +1115,10 @@ static int cpu_count(void) {   // the CPUs this process may run on (a build pinn
      if (GetProcessAffinityMask(GetCurrentProcess(), &mine, &sys) && mine) return __builtin_popcountll((unsigned long long)mine);
      return (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
  #else
@@ -274,9 +1242,128 @@
      long n = sysconf(_SC_NPROCESSORS_ONLN);
      return n > 0 ? (int)n : 1;
  #endif
+diff --git a/src/gfx/vkb_shbin.c b/src/gfx/vkb_shbin.c
+index 7f78b33..6eeebdf 100644
+--- a/src/gfx/vkb_shbin.c
++++ b/src/gfx/vkb_shbin.c
+@@ -26,6 +26,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef __PROSPERO__
++#include <unistd.h>
++#endif
+ 
+ #include "compat/gfx_compat.h"
+ #include "host/hle.h"
+@@ -185,6 +188,13 @@ void vkb_shbin_put(const char *key, const vkb_shbin_variant *v, const void *data
+             fflush(g_f) == 0) {
+             s->off = g_end + RECORD; s->size = n; s->state = 1;
+             g_end += RECORD + size;
++#ifdef __PROSPERO__
++            // (TSword PS5 0.4.8) onto the drive every 2 s: a console reset by its power button otherwise loses the
++            // binaries the run made, and the next run compiles them all again
++            static uint64_t synced;
++            uint64_t now = runtime_now_ns();
++            if (now - synced > 2000000000ull) synced = now, fsync(fileno(g_f));
++#endif
+             g_records++;
+             g_bytes += size;
+         } else if (s->state == 0) memset(s, 0, sizeof *s);
+diff --git a/src/gfx/vkb_shpack.c b/src/gfx/vkb_shpack.c
+index 2e397a8..15f0c87 100644
+--- a/src/gfx/vkb_shpack.c
++++ b/src/gfx/vkb_shpack.c
+@@ -27,9 +27,58 @@ static const rec_t *g_idx;
+ static size_t g_n, g_size;
+ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+ 
++#ifdef __PROSPERO__
++// (TSword PS5 0.4.15) Read, not mapped: a mapped pack is read by page faults, in the kernel, where a thread cannot be
++// stopped or interrupted, and from the USB drive the game reads its files from at the same time. 0.4.11-0.4.14 stopped
++// with the replaying thread stuck there (it did not answer a signal) as a new scene's first shaders were looked up, and
++// the whole console froze with it. The index (64 bytes a shader) is read into memory once; a shader's bytes with pread.
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++static int g_fd = -1;
++static rec_t *g_idx_mem;
++static int read_at(void *dst, size_t n, uint64_t off) {
++    for (size_t done = 0; done < n;) {
++        ssize_t r = pread(g_fd, (uint8_t *)dst + done, n - done, (off_t)(off + done));
++        if (r <= 0) return 0;
++        done += (size_t)r;
++    }
++    return 1;
++}
++#endif
+ static void open_pack(void) {
+     const char *path = getenv("TOTK_SHADER_PACK");
+     if (!path || !*path) path = "data/shaders/translated.pack";
++#ifdef __PROSPERO__
++    {
++        int fd = open(path, O_RDONLY);
++        struct stat st;
++        uint8_t h[24];
++        if (fd < 0 || fstat(fd, &st) || st.st_size < 32) { VLOG("shader pack %s: cannot open it", path); if (fd >= 0) close(fd); return; }
++        g_fd = fd;
++        uint32_t version, count;
++        uint64_t at;
++        if (!read_at(h, sizeof h, 0)) { VLOG("shader pack %s: cannot read it", path); return; }
++        memcpy(&version, h + 8, 4);
++        memcpy(&count, h + 12, 4);
++        memcpy(&at, h + 16, 8);
++        if (memcmp(h, "UTSPACK1", 8) || (version != 1 && version != 2) || at + (uint64_t)count * sizeof(rec_t) > (uint64_t)st.st_size) {
++            VLOG("shader pack %s: not a shader pack or damaged", path);
++            return;
++        }
++        if (!(g_idx_mem = malloc((size_t)count * sizeof(rec_t))) || !read_at(g_idx_mem, (size_t)count * sizeof(rec_t), at)) {
++            VLOG("shader pack %s: its index cannot be read", path);
++            free(g_idx_mem), g_idx_mem = NULL;
++            return;
++        }
++        g_idx = g_idx_mem;
++        g_n = count;
++        g_size = (size_t)st.st_size;
++        g_map = (const uint8_t *)1;   // (only "open": nothing is mapped on the console)
++        VLOG("shader pack %s: %zu shaders, %.0f MiB (read as needed, not mapped)", path, g_n, g_size / 1048576.0);
++        return;
++    }
++#endif
+ #ifdef _WIN32
+     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+     if (f == INVALID_HANDLE_VALUE) return;
+@@ -92,10 +141,25 @@ int vkb_shpack_get(const char *key, char **json, uint32_t **spv, size_t *spv_byt
+             char *j = malloc((size_t)r->json_len + 1);
+             uint32_t *s = malloc(r->spv_len ? r->spv_len : 4);
+             if (!j || !s) { free(j); free(s); return 0; }
++#ifdef __PROSPERO__
++            uint8_t *z = r->spv_stored ? malloc(stored ? stored : 1) : NULL;
++            int got = read_at(j, r->json_len, r->json_off) &&
++                      (r->spv_stored ? z && read_at(z, stored, r->spv_off) : read_at(s, r->spv_len, r->spv_off));
++            j[r->json_len] = 0;
++            if (!got) { VLOG("shader pack: shader %.12s cannot be read", key); free(z); free(j); free(s); return 0; }
++            if (r->spv_stored && ZSTD_decompress(s, r->spv_len, z, stored) != r->spv_len) {
++                VLOG("shader pack: shader %.12s does not unpack (the file is damaged)", key);
++                free(z); free(j); free(s);
++                return 0;
++            }
++            free(z);
++            if (0) {
++#else
+             memcpy(j, g_map + r->json_off, r->json_len);
+             j[r->json_len] = 0;
+             if (!r->spv_stored) memcpy(s, g_map + r->spv_off, r->spv_len);
+             else if (ZSTD_decompress(s, r->spv_len, g_map + r->spv_off, stored) != r->spv_len) {
++#endif
+                 VLOG("shader pack: shader %.12s does not unpack (the file is damaged)", key);
+                 free(j); free(s);
+                 return 0;
+diff --git a/src/gfx/vkb_tex.c b/src/gfx/vkb_tex.c
+index 2445c0a..1b9d29a 100644
 --- a/src/gfx/vkb_tex.c
 +++ b/src/gfx/vkb_tex.c
-@@ -1682,7 +1682,7 @@
+@@ -1682,7 +1682,7 @@ static int plan_prepare(vkb_image *im, uplan *P) {   // 1: the bytes are in uplo
      nvn_tex_layout(d, &L);
      uintptr_t at = (uintptr_t)im->storage;
      int vpool = totk_vpool_gather(at, 0, NULL);
@@ -285,7 +1372,7 @@
      int ns = (int)(im->levels * im->layers);
      if (!ns || !(P->s = calloc((size_t)ns, sizeof *P->s))) return 0;
      P->ns = ns; P->bc = -1;
-@@ -1878,7 +1878,7 @@
+@@ -1878,7 +1878,7 @@ void vkb_tex_prefetch(const tex_t *t) {
      uintptr_t at = (uintptr_t)t->mem;
      if (!astc) return;
      uint64_t key = pfs_key(t->mem, d);
@@ -294,7 +1381,7 @@
      if (totk_vpool_gather(at, 0, NULL)) { pfs_set(key, PFS_VPOOL); return; }
      static pthread_once_t once = PTHREAD_ONCE_INIT;
      pthread_mutex_lock(&g_pf_mu);
-@@ -2046,7 +2046,7 @@
+@@ -2046,7 +2046,7 @@ static int tex_upload(VkCommandBuffer cb, vkb_image *im) {
      // in our own memory, which the game never writes, and its layout's size may run past that allocation's end (a
      // texture at the end of the pool: the first Linux run read past it and faulted, 2026-11-01).
      uintptr_t at = (uintptr_t)im->storage;
@@ -303,9 +1390,11 @@
      im->content_hash = game_memory && !im->vpool_gen && L.size <= HASH_MAX && !nvn_dirty_tracked(im->storage, L.size)
                         ? tex_hash(im->storage, L.size) : 0;
      im->hash_sub = 0;
+diff --git a/src/host/boot.c b/src/host/boot.c
+index 8029b78..696cf86 100644
 --- a/src/host/boot.c
 +++ b/src/host/boot.c
-@@ -55,6 +55,14 @@
+@@ -55,6 +55,14 @@ static int exe_dir(char *path, size_t n) {
  }
  static int enter_dir(const char *path) { return SetCurrentDirectoryA(path) != 0; }
  #define name_eq _stricmp
@@ -320,7 +1409,7 @@
  #else
  #define SEP '/'
  static int exe_dir(char *path, size_t n) {
-@@ -110,6 +118,9 @@
+@@ -110,6 +118,9 @@ static void deck_defaults(void) {
  
  static const char *default_exefs(void) {
      const char *exefs = "data/exefs";
@@ -330,9 +1419,11 @@
      char path[4096];
      if (!exe_dir(path, sizeof path)) return exefs;
      char cfg[4096 + 32];
+diff --git a/src/host/frame_rate.c b/src/host/frame_rate.c
+index 42ca87e..c8dc2f4 100644
 --- a/src/host/frame_rate.c
 +++ b/src/host/frame_rate.c
-@@ -119,7 +119,7 @@
+@@ -119,7 +119,7 @@ static int readable(uint64_t a, size_t n) {
  static int rd(uint64_t a, void *out, size_t n) { if (!readable(a, n)) return 0; memcpy(out, (const void *)(uintptr_t)a, n); return 1; }
  static uint64_t rp(uint64_t a) { uint64_t p = 0; return rd(a, &p, 8) ? p : 0; }
  static int player_pos(float xyz[3]) {
@@ -341,7 +1432,7 @@
      int32_t n = 0;
      if (!scene || !rd(scene + 0x50, &n, 4) || n < 14 || n > 256) return 0;
      uint64_t comps = rp(scene + 0x58), resident = comps ? rp(comps + 13 * 8) : 0;
-@@ -217,7 +217,7 @@
+@@ -217,7 +217,7 @@ static void camera_near(void) {
      static int done;
      if (done) return;
      static const float shipped[7] = {0.1f, 25000.0f, 0.01f, 0.1f, 0.01f, 0.1f, 0.025f};
@@ -350,6 +1441,27 @@
      const char *e = getenv("TOTK_CAMERA_NEAR");
      float want = e && *e ? strtof(e, NULL) : 1.0f;
      done = 1;
+diff --git a/src/host/fs.c b/src/host/fs.c
+index 428973f..e4779a3 100644
+--- a/src/host/fs.c
++++ b/src/host/fs.c
+@@ -853,8 +853,14 @@ static unsigned write_file(uint64_t h, int64_t offset, const void *buffer, uint6
+     if ((uint64_t)offset + size > (uint64_t)st.st_size && !(mode & OPEN_APPEND)) return R_APPEND_REQUIRED;
+     if (f->save) save_touched();
+     uint64_t done = 0, t0 = runtime_now_ns();
++    // (TSword PS5 0.4.18) the game's buffer backed before the kernel reads it, as for reads into game memory above:
++    // on the console a kernel access to guest memory the game has not touched yet is not a fault but EFAULT (the save
++    // at the start of the game: "save write ... failed: errno 14", 2026-11-13)
++    guest_prepare_write((void *)(uintptr_t)buffer, size);
++    int tries = 0;
+     while (done < size) {
+         ssize_t n = pwrite(fd, (const uint8_t *)buffer + done, (size_t)(size - done), offset + (off_t)done);
++        if (n < 0 && errno == EFAULT && tries++ < 8) { guest_prepare_write((uint8_t *)(uintptr_t)buffer + done, size - done); continue; }
+         if (n <= 0) {
+             fprintf(stderr, "[totk] save write at %#llx (%#llx bytes from %p) failed: errno %d\n",
+                     (unsigned long long)(offset + (off_t)done), (unsigned long long)(size - done),
+diff --git a/src/host/guest.c b/src/host/guest.c
+index d3b855a..5f9e163 100644
 --- a/src/host/guest.c
 +++ b/src/host/guest.c
 @@ -1,99 +1,101 @@
@@ -553,9 +1665,11 @@
 +}
 +extern void (*rt_fault_extra)(void);
 +__attribute__((constructor)) static void install_fault_report(void) { rt_fault_extra = guest_fault_report; }
+diff --git a/src/host/mods.c b/src/host/mods.c
+index f91a686..bfed093 100644
 --- a/src/host/mods.c
 +++ b/src/host/mods.c
-@@ -900,7 +900,11 @@
+@@ -900,7 +900,11 @@ static int code_write(void *at, const void *bytes, size_t n) {
  }
  #else
  #define CODE_LIB "data/mods/code.so"
@@ -567,9 +1681,11 @@
  static void *lib_sym(void *h, const char *s) { return dlsym(h, s); }
  static uint8_t *near_block(uintptr_t at) {
      for (uintptr_t d = 1 << 20; d < (1ull << 31) - (1u << 20); d += 1 << 20)
+diff --git a/src/host/profiler.c b/src/host/profiler.c
+index fe5f6c5..7880486 100644
 --- a/src/host/profiler.c
 +++ b/src/host/profiler.c
-@@ -317,7 +317,7 @@
+@@ -317,7 +317,7 @@ void runtime_profiler_start(void) {
      if (h) SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
      fprintf(stderr, "[prof] armed: %.0f s from now, for %.0f s, report %s\n", start_s, duration_s, out_path);
  }
@@ -578,7 +1694,7 @@
  // Linux (the Steam Deck): the same report from per-thread CPU-time timers. Every thread of the process gets a timer on
  // its own CPU clock that sends it SIGPROF each millisecond it runs; the handler counts its instruction pointer. Threads
  // made later are picked up every half second. The samples are all running time (a waiting thread spends no CPU), so a
-@@ -582,6 +582,15 @@
+@@ -582,6 +582,15 @@ void runtime_profiler_start(void) {
      if (pthread_create(&th, NULL, profiler, NULL) == 0) pthread_detach(th);
      fprintf(stderr, "[prof] armed: %.0f s from now, for %.0f s, report %s\n", start_s, duration_s, out_path);
  }
@@ -594,9 +1710,11 @@
  #endif
  
  // The game is closing (window_sdl.c, before _Exit): a profile still sampling stops and writes what it has, rather than
+diff --git a/src/host/threads.c b/src/host/threads.c
+index d663e0d..9d01648 100644
 --- a/src/host/threads.c
 +++ b/src/host/threads.c
-@@ -1,1310 +1,1323 @@
+@@ -1,1310 +1,1507 @@
 -/* Horizon kernel threads and synchronization for the recompiled game.
 - * Ported from MacNativeGames games/totk/runtime/threads.c @b75be8c (MIT, "Adapted from pinned D2R Mobile
 - * host/hle_thread.c, MIT"). Changes: each guest thread runs the recompiled code on its own host thread with a Cpu
@@ -1941,6 +3059,7 @@
 +#include "host.h"
 +#include "ipc.h"
 +#include <errno.h>
++#include <stdatomic.h>
 +#include <sched.h>
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -2034,6 +3153,8 @@
 +    uint64_t st_inv_ns, st_inv_max;   // core waits while a worse-priority thread held a core this one may use: total, longest
 +    // asynchronous preemption (below): this thread's host-call depth and Cpu (TLR), interruption state
 +    volatile int *depth; Cpu *cpu; int ap_ok, ap_pending; uint64_t ap_rip, ap_last;
++    const char *volatile host_fn; volatile uint64_t host_t0;   // (0.4.12) the host call it is in, since when (stall report)
++    const char *volatile where; volatile uint64_t where_t0;    // (0.4.13) where in it (runtime_thread_where)
 +#ifdef _WIN32
 +    HANDLE ap_h; CONTEXT *ap_ctx;
 +#else
@@ -2066,6 +3187,10 @@
 +static unsigned long os_tid_self(void) { return (unsigned long)syscall(SYS_gettid); }
 +#endif
 +static int os_times(unsigned long tid, uint64_t *run, uint64_t *delay) {
++#ifdef __PROSPERO__
++    (void)tid; (void)run; (void)delay;
++    return 0;   // (TSword PS5 0.5.9: no /proc - an fopen refused per guest thread per report)
++#endif
 +    char path[64];
 +    snprintf(path, sizeof path, "/proc/self/task/%lu/schedstat", tid);
 +    FILE *f = fopen(path, "r");
@@ -2078,6 +3203,9 @@
 +}
 +#endif
 +static thr_t *g_all;
++#ifdef __PROSPERO__
++static void stall_watch_start(void);   // (runtime_dump_threads, below)
++#endif
 +static thr_t *g_main_thr;   // the guest main thread (svc_thread_main_init): its share of a long frame
 +
 +#define MAX_H 4096
@@ -2130,6 +3258,8 @@
 +// 挂起直到被唤醒或超时（ns<0 无限、0 立即超时）；返回 wres 或 R_TIMEOUT
 +// Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 +static int64_t block_inner(thr_t *t, int kind, int64_t ns);
++static int fast_wake_on(void);        // (0.5.10, beside block below)
++static int quick_handover_on(void);
 +// ---------- Virtual cores ----------
 +// Horizon runs at most one thread per core, and TOTK keys per-core data (allocators, job queues) by
 +// GetCurrentCoreNumber without locks. Guest threads therefore hold one of the three application cores while they
@@ -2140,7 +3270,10 @@
 +static thr_t *g_core_owner[NCORE];
 +static thr_t *g_core_wait;
 +static int g_cores_on = -1;
-+static int cores_enabled(void) { if (g_cores_on < 0) g_cores_on = getenv("TOTK_FREE_CORES") ? 0 : 1; return g_cores_on; }
++static int cores_enabled(void) {   // (TSword PS5 0.4.7: TOTK_FREE_CORES=0 counts as not set, so ultratears.cfg can say it)
++    if (g_cores_on < 0) { const char *e = getenv("TOTK_FREE_CORES"); g_cores_on = e && *e != '0' ? 0 : 1; }
++    return g_cores_on;
++}
 +static int core_allowed(const thr_t *t, int c) { return (int)((t->mask >> c) & 1); }
 +/* Horizon's priority inheritance (UltraTears, 2026-11-04): a thread that owns a guest mutex counts at the priority of
 +   the best thread blocked on it, for handing out cores and for preemption. Without it a low-priority owner of a mutex
@@ -2222,9 +3355,17 @@
 +static int ap_on(void) {
 +    if (g_ap >= 0) return g_ap;
 +    const char *e = getenv("TOTK_ASYNC_PREEMPT");
++#ifdef __PROSPERO__
++    // (TSword PS5 0.4.6) off unless TOTK_ASYNC_PREEMPT=1: its signals interrupt game threads wherever they are, system
++    // calls included, and every run with it stopped the game after its first frame with the console's picture frozen
++    // (2026-11-13, 0.4.2 to 0.4.5). WSword has none. Without it a thread gives its core up at its next SVC or call.
++    int on = e && !strcmp(e, "1") && cores_enabled() && !getenv("TOTK_NO_PREEMPT");
++    const char *why = on ? NULL : "off on the PS5 (TOTK_ASYNC_PREEMPT=1: on)";
++#else
 +    int on = !(e && !strcmp(e, "0")) && cores_enabled() && !getenv("TOTK_NO_PREEMPT");
-+    uintptr_t lo = 0, hi = 0;
 +    const char *why = on ? NULL : "off";
++#endif
++    uintptr_t lo = 0, hi = 0;
 +    if (on && !rt_lifted_range(&lo, &hi)) on = 0, why = "no lifted code range";
 +    const uintptr_t host[] = {(uintptr_t)runtime_ap_stub, (uintptr_t)runtime_core_checkpoint, (uintptr_t)rt_svc,
 +                              (uintptr_t)rt_dispatch, (uintptr_t)guest_call};
@@ -2532,7 +3673,28 @@
 +                (unsigned long long)g_ap_fail);
 +}
 +
-+static void core_take(thr_t *t) {   // holding G; waits until a core in t's mask is handed over
++static void core_take_wait(thr_t *t);
++#ifdef __PROSPERO__
++/* (TSword PS5 0.5.3) Each of the game's three cores on a physical core of its own - both its hardware threads - and
++   every other thread on the cores left (runtime/platform/ps5.c ps5_pin_core, WSword PS5's placement): left to the
++   scheduler, a recording thread or the shader compiler shared a physical core with the game's main thread, whose speed
++   sets the frame rate. A thread moves when it takes another core than the one it was last placed for. */
++void ps5_pin_core(int core);
++static __thread int t_pinned = -1;
++static _Atomic uint64_t g_repins;   // (0.5.9) moves to another physical core, for the thread report
++#endif
++static void core_take(thr_t *t) {   // holding G
++    core_take_wait(t);
++#ifdef __PROSPERO__
++    if (t == t_self && t->cur_core >= 0 && quick_handover_on()) {   // (0.5.10) once, on all three game cores' CPUs
++        if (t_pinned != 99) t_pinned = 99, ps5_pin_core(-1);
++    } else if (t == t_self && t->cur_core >= 0 && t->cur_core != t_pinned) {
++        if (t_pinned >= 0) atomic_fetch_add_explicit(&g_repins, 1, memory_order_relaxed);
++        t_pinned = t->cur_core, ps5_pin_core(t->cur_core);
++    }
++#endif
++}
++static void core_take_wait(thr_t *t) {   // holding G; waits until a core in t's mask is handed over
 +    if (!cores_enabled() || t->cur_core >= 0) return;
 +    if (!(t->mask & ((1u << NCORE) - 1))) die("thread %#x core mask %#llx has no application core", t->handle, (unsigned long long)t->mask);
 +    int c = t->core >= 0 && t->core < NCORE && core_allowed(t, t->core) && !g_core_owner[t->core] ? t->core : -1;
@@ -2550,11 +3712,14 @@
 +    // microseconds (a worker's job ends, an SVC hands it over), and a sleep costs the host's wake latency on top
 +    // (15-20 us on the Steam Deck, 2026-11-04). core_grant sets cur_core under G; reading it here without G is a hint.
 +    static int64_t spin_ns = -1;
-+    if (spin_ns < 0) { const char *e = getenv("TOTK_CORE_SPIN_US"); spin_ns = (e && *e ? atoll(e) : 0) * 1000; }   // [temporary] 0 by default, see pi_on
++    if (spin_ns < 0) { const char *e = getenv("TOTK_CORE_SPIN_US"); spin_ns = (e && *e ? atoll(e) : fast_wake_on() ? 20 : 0) * 1000; }   // [temporary] 0 by default, see pi_on; 20 with Fast wake-ups (0.5.10)
 +    if (spin_ns > 0) {
 +        g_unlock();
 +        uint64_t s0 = now_ns();
-+        while (__atomic_load_n(&t->cur_core, __ATOMIC_ACQUIRE) < 0 && now_ns() - s0 < (uint64_t)spin_ns) __builtin_ia32_pause();
++        for (unsigned i = 1; __atomic_load_n(&t->cur_core, __ATOMIC_ACQUIRE) < 0; i++) {
++            __builtin_ia32_pause();
++            if (!(i & 31) && now_ns() - s0 >= (uint64_t)spin_ns) break;
++        }
 +        g_lock();
 +    }
 +    if (g_ap > 0 && t->cur_core < 0 && ap_target(t)) {   // most waits end within microseconds: spin before interrupting
@@ -2591,6 +3756,21 @@
 +    for (const thr_t *o = g_core_wait; o; o = o->cnext)
 +        if (o->handle == h) { core_kick(o); return; }
 +}
++void runtime_thread_host(const char *name) {   // (runtime/dispatch.c) entering / leaving a host call at depth 0
++    thr_t *t = t_self;
++    if (!t) return;
++    if (name) t->host_t0 = now_ns();
++    t->host_fn = name;
++}
++// (0.4.13) where inside a host call this thread is (a wait, the driver's submit...): returns the previous place
++const char *runtime_thread_where(const char *what) {
++    thr_t *t = t_self;
++    if (!t) return NULL;
++    const char *prev = t->where;
++    t->where = what;
++    if (what) t->where_t0 = now_ns();
++    return prev;
++}
 +void runtime_thread_note_hle(unsigned i) { thr_t *t = me_or_null(); if (t) t->last_hle = (int)i + 1; }   // hle_stack.c, while tracing
 +uint32_t runtime_thread_current_handle(void) { thr_t *t = me_or_null(); return t ? t->handle : 0; }
 +// Host services that wait for other threads or the GPU give the core up around the wait (no host locks held).
@@ -2620,6 +3800,7 @@
 +extern __thread volatile int *rt_preempt_flag;   // runtime/dispatch.c
 +extern void (*rt_preempt_fn)(void);
 +static void preempt_point_set(thr_t *t) {
++    fast_wake_on(), quick_handover_on();   // (0.5.10: decided, and said in the log, on a thread with a full host stack)
 +    rt_preempt_fn = runtime_core_checkpoint;
 +    rt_preempt_flag = t && cores_enabled() && !getenv("TOTK_NO_PREEMPT") ? &t->preempt : NULL;   // TOTK_NO_PREEMPT=1: as before
 +}
@@ -2637,7 +3818,7 @@
 +    static uint64_t handoff_ns;
 +    if (on < 0) {
 +        const char *e = getenv("TOTK_SPIN_HANDOFF_US");
-+        handoff_ns = (uint64_t)(e && *e ? atoll(e) : 50) * 1000;
++        handoff_ns = (uint64_t)(e && *e ? atoll(e) : quick_handover_on() ? 10 : 50) * 1000;   // (0.5.10: 10 with Quick core hand-over)
 +        e = getenv("TOTK_SPIN");
 +        on = !(e && *e == '0');
 +    }
@@ -2719,9 +3900,13 @@
 +            if (r[j].hold > r[i].hold) { row t = r[i]; r[i] = r[j]; r[j] = t; }
 +    // "on a core": the time holding a virtual core (the three cores give at most 3x the frame); "away": neither on a
 +    // core nor in a guest wait - a host service that gave its core up (GPU, audio, files), or the host not running it
++    double repins = 0;
++#ifdef __PROSPERO__
++    { static uint64_t last_repins; uint64_t rp = atomic_load_explicit(&g_repins, memory_order_relaxed); repins = (double)(rp - last_repins) / frames; last_repins = rp; }
++#endif
 +    fprintf(stderr, "[totk] guest threads per frame: virtual cores held %.2f of %.2f ms, waiting for a virtual core %.2f ms in all, "
-+            "wake latency %.0f us average (%.0f wakes a frame); host: CPU %.2f ms, waiting for a processor %.2f ms\n", hold_all, 3 * frame_ms, core_all,
-+            wakes_all ? wake_all / wakes_all / 1e3 : 0.0, wakes_all / frames, cpu_all, dly_all);
++            "wake latency %.0f us average (%.0f wakes a frame), %.1f moves to another physical core; host: CPU %.2f ms, waiting for a processor %.2f ms\n",
++            hold_all, 3 * frame_ms, core_all, wakes_all ? wake_all / wakes_all / 1e3 : 0.0, wakes_all / frames, repins, cpu_all, dly_all);
 +    for (int i = 0; i < n && i < 10; i++) {
 +        double away = frame_ms > 0 ? frame_ms - r[i].all - r[i].core - r[i].hold : 0.0;
 +        fprintf(stderr, "[totk]   thread %#x prio %d: on a core %.1f ms, core wait %.2f ms (%.1f), blocked %.1f ms (lock %.1f, cond %.1f, address %.1f, sync %.1f; %.1f waits), "
@@ -2756,6 +3941,46 @@
 +    g_unlock();
 +}
 +
++/* (TSword PS5 0.5.10) Two switches, Settings > Performance, ultratears.cfg:
++   TOTK_FAST_WAKE (Fast wake-ups; on by default since 0.5.11, =0 off): a thread that blocks on a lock, a condition or an address watches for its wake for
++   up to TOTK_FAST_WAKE_US (40) before it sleeps, and one that waits for a virtual core for up to TOTK_CORE_SPIN_US (20)
++   - the game's frame is a chain of short hand-offs between its main thread and its workers (0.5.7's logs: the main
++   thread blocked on addresses 13.4 ms a frame), and each sleep added the console's wake latency to the chain. The
++   watch runs with G given up and costs a processor for those microseconds; a wake that comes later sleeps as before.
++   TOTK_QUICK_HANDOVER=1 (Quick core hand-over): a guest spin wait hands its core to a waiting thread after 10 us
++   instead of 50 (TOTK_SPIN_HANDOFF_US still wins), and game threads run on the three game cores' CPUs together, not
++   re-pinned to one physical core at each change of virtual core (a system call and a move to another processor). */
++static int g_fast_wake = -1, g_quick_handover = -1;
++static int fast_wake_on(void) {
++    if (g_fast_wake < 0) {
++        const char *e = getenv("TOTK_FAST_WAKE");   // (on by default since 0.5.11; =0 off)
++        g_fast_wake = !(e && *e == '0');
++        fprintf(stderr, "[totk] fast wake-ups: %s (TOTK_FAST_WAKE)\n", g_fast_wake ? "on: blocked threads watch for their wake before sleeping" : "off");
++    }
++    return g_fast_wake;
++}
++static int quick_handover_on(void) {
++    if (g_quick_handover < 0) {
++        const char *e = getenv("TOTK_QUICK_HANDOVER");
++        g_quick_handover = e && *e == '1';
++        fprintf(stderr, "[totk] quick core hand-over: %s (TOTK_QUICK_HANDOVER)\n", g_quick_handover ? "on: spin waits give their core up after 10 us, game threads on all three game cores' CPUs" : "off");
++    }
++    return g_quick_handover;
++}
++static uint64_t fast_wake_ns(void) {
++    static int64_t v = -1;
++    if (v < 0) { const char *e = getenv("TOTK_FAST_WAKE_US"); v = (e && *e ? atoll(e) : 40) * 1000; if (v > 1000000) v = 1000000; }
++    return (uint64_t)v;
++}
++// Watches *flag (set under G by another thread) for up to ns, without G; the clock read every 32 passes. 1: it was set.
++static int spin_watch(const volatile int *flag, uint64_t ns) {
++    uint64_t t0 = now_ns();
++    for (unsigned i = 1;; i++) {
++        if (__atomic_load_n(flag, __ATOMIC_ACQUIRE)) return 1;
++        __builtin_ia32_pause();
++        if (!(i & 31) && now_ns() - t0 >= ns) return __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
++    }
++}
 +static int64_t block(thr_t *t,int kind,int64_t ns) {
 +    if (ns == 0) return block_inner(t, kind, ns);
 +    core_put(t); int64_t r = block_inner(t, kind, ns); core_take(t); return r;
@@ -2782,6 +4007,13 @@
 +    uint64_t guest_deadline = det_wait ? guest_ns() + (uint64_t)ns : 0;
 +    if (ns > 0 && !det_wait) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
 +                  if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
++    if (!det_wait && kind >= 1 && kind <= 3 && fast_wake_on() && !t->woke) {   // (0.5.10) Fast wake-ups
++        uint64_t w = fast_wake_ns();
++        if (ns > 0 && (uint64_t)ns < w) w = (uint64_t)ns;
++        g_unlock();
++        spin_watch(&t->woke, w);
++        g_lock();   // (the loop reads woke under G: a wake while we watched set it, its signal unheard)
++    }
 +    while (!t->woke) {
 +        int rc;
 +        if (det_wait) {
@@ -2874,11 +4106,16 @@
 +    g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_main_thr = t; core_take(t); g_unlock();
 +    t_self = t;
 +    preempt_point_set(t);
++#ifdef __PROSPERO__
++    stall_watch_start();
++#endif
 +    return t->handle;
 +}
 +
 +static _Atomic uint64_t g_main_yield_n, g_main_yield_ns;   // 只有客体主线程写；诊断行在同一线程读 | Written only by the guest main thread; the diagnostic line reads it on the same thread
 +void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = g_main_yield_n; *ns = g_main_yield_ns; }
++// TSword: is the calling thread the game's main thread? (the graphics-call profile, gfx/nvn/nvn_registry.c)
++int runtime_on_main_thread(void) { return t_self && t_self == g_main_thr; }
 +
 +// ---------- 同步对象 ----------
 +// ---------- Synchronization objects ----------
@@ -3229,10 +4466,108 @@
 +// ---------- Diagnostics ----------
 +// MacNativeGames dumps every guest thread's wait state and guest return chain through Mach APIs (TOTK_DUMP_AFTER).
 +// TODO(port): a Windows version for hang diagnosis.
++#ifdef __PROSPERO__
++// (TSword PS5 0.4.6) The console's version, for a game that stops: every guest thread - its priority, the virtual core
++// it holds, what it waits for, its last SVC and the game function it last called from - and the cores' owners. Read
++// with the global lock when it can be had in a second, else without it (the lock may be what everything waits on).
++void runtime_dump_threads(void) {
++    int locked = 0;
++    for (int i = 0; i < 100 && !(locked = pthread_mutex_trylock(&G) == 0); i++) usleep(10000);
++    static const char *const kinds[] = {"running / ready", "a mutex", "a condition", "an address", "sync objects"};
++    fprintf(stderr, "[stall] guest threads%s; cores:", locked ? "" : " (the global lock is held: read without it)");
++    for (int c = 0; c < NCORE; c++) fprintf(stderr, " %d=%#x", c, g_core_owner[c] ? g_core_owner[c]->handle : 0);
++    fprintf(stderr, "\n");
++    uint64_t now = now_ns();
++    int n = 0;
++    for (thr_t *t = g_all; t && n < 96; t = t->all, n++) {
++        if (t->exited) continue;
++        uint64_t off = 0;
++        const char *fn = t->last_lr ? loader_symbol_at(t->last_lr - 4, &off) : NULL;
++        fprintf(stderr, "[stall]   %#x prio %d core %d%s: waits for %s", t->handle, t->prio, t->cur_core,
++                t->preempt ? " (a better thread wants its core)" : "", t->wkind >= 0 && t->wkind < 5 ? kinds[t->wkind] : "?");
++        if (t->wkind == 1 || t->wkind == 3) fprintf(stderr, " %#llx", (unsigned long long)t->waddr);
++        if (t->wkind == 1) fprintf(stderr, " (held by %#x)", ld32(t->waddr) & ~WAITERS_BIT);
++        const char *hf = t->host_fn;
++        if (hf) fprintf(stderr, ", in the host call %s for %.1f s", hf, (now - t->host_t0) / 1e9);
++        const char *wh = t->where;
++        if (hf && wh) fprintf(stderr, " (at: %s, for %.1f s)", wh, (now - t->where_t0) / 1e9);
++        if (t->wkind == 4) for (int i = 0; i < t->nwh && i < 4; i++) fprintf(stderr, " %#x", t->wh[i]);
++        if (t->core_t0) fprintf(stderr, ", for a core since %.1f s", (now - t->core_t0) / 1e9);
++        fprintf(stderr, "; last SVC %#x, %llu SVCs; from %s+%#llx (lr %#llx)\n", t->last_svc, (unsigned long long)t->nsvc,
++                fn ? fn : "?", (unsigned long long)off, (unsigned long long)t->last_lr);
++        if (hf) { void plat_thread_stack(pthread_t pt); plat_thread_stack(t->pt); }   // (0.4.14) where in the host call
++    }
++    if (locked) pthread_mutex_unlock(&G);
++    ap_report();
++    void vkb_shader_progress_line(int force);
++    vkb_shader_progress_line(1);
++    void vkb_gpu_state_line(void);   // (0.4.13) GPU submissions made, sent and finished
++    vkb_gpu_state_line();   // (0.4.8) a first frame that is compiling its shaders is not stuck
++}
++// Watches the game's frames from its first one on: none for 10 s, and the threads are dumped (again each minute).
++static void *stall_watch(void *unused) {
++    (void)unused;
++    uint64_t dm_nvn_frame_count(void);
++    uint64_t last = 0, same = 0, next_dump = 10;
++    for (;;) {
++        sleep(1);
++        uint64_t f = dm_nvn_frame_count();
++        if (!f) continue;
++        if (f != last) { last = f, same = 0, next_dump = 10; continue; }
++        if (++same == next_dump) {
++            fprintf(stderr, "[stall] the game has made no frame for %llu s (frame %llu): what its threads are doing\n",
++                    (unsigned long long)same, (unsigned long long)f);
++            runtime_dump_threads();
++            next_dump += 60;
++        }
++    }
++    return NULL;
++}
++static void stall_watch_start(void) {
++    static int started;
++    if (started++) return;
++    pthread_t t;
++    if (!pthread_create(&t, NULL, stall_watch, NULL)) pthread_detach(t);
++}
++#else
 +void runtime_dump_threads(void) { LOG("thread dump not ported yet"); }
++#endif
+diff --git a/src/host/ui_prompts.c b/src/host/ui_prompts.c
+index d64dab9..1a25544 100644
+--- a/src/host/ui_prompts.c
++++ b/src/host/ui_prompts.c
+@@ -39,6 +39,12 @@ int totk_sarc_member(const uint8_t *d, size_t n, const char *name, size_t *lo, s
+ /* ---- the controls (as window_sdl.c binds_load reads them) */
+ static int xbox_layout(void) { const char *v = getenv("TOTK_BIND_pad_layout"); return v && !strcmp(v, "xbox"); }
+ static int on_deck(void) { const char *v = getenv("SteamDeck"); return v && !strcmp(v, "1"); }
++/* (TSword PS5) the DualSense: its shoulders and triggers named as on it (L1 / L2...), as the Deck's */
++#ifdef __PROSPERO__
++static int on_dualsense(void) { return 1; }
++#else
++static int on_dualsense(void) { return 0; }
++#endif
+ /* the first SDL gamepad name bound to the Switch action (pad_<id>), else the layout's default */
+ static void bound(const char *id, const char *dflt, char *out, size_t cap) {
+     char var[48];
+@@ -76,6 +82,13 @@ static const char *input_label(const char *n) {
+     int x = xbox_layout(), deck = on_deck(), p = place_of(n);
+     static const char *const L[4] = {"A", "B", "X", "Y"};
+     if (p >= 0) return L[letter_at(p)];
++    if (on_dualsense()) {   /* (sdl_ps5.c: the touch pad's click is back, Options start) */
++        if (!strcmp(n, "back")) return "Touch";
++        if (!strcmp(n, "start")) return "Options";
++        if (!strcmp(n, "leftstick")) return "L3";
++        if (!strcmp(n, "rightstick")) return "R3";
++        deck = 1;
++    }
+     if (!strcmp(n, "leftshoulder")) return deck ? "L1" : x ? "LB" : "L";
+     if (!strcmp(n, "rightshoulder")) return deck ? "R1" : x ? "RB" : "R";
+     if (!strcmp(n, "lefttrigger")) return deck ? "L2" : x ? "LT" : "ZL";
+diff --git a/src/host/watch.c b/src/host/watch.c
+index 181e707..517d598 100644
 --- a/src/host/watch.c
 +++ b/src/host/watch.c
-@@ -329,7 +329,7 @@
+@@ -329,7 +329,7 @@ static void bb_log_local(const char *what, const bb_t *b, uint64_t lr) {
              f[10], f[12], f[13], f[14]);
  }
  static void bb_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
@@ -3241,7 +4576,7 @@
      uint64_t res = *(volatile uint64_t *)(uintptr_t)x0;
      if (res < GUEST_LO || res >= GUEST_HI || *(volatile uint16_t *)(uintptr_t)(res + 0x38) != bb_nb) return;
      uint64_t locs = *(volatile uint64_t *)(uintptr_t)(x0 + 24);
-@@ -373,7 +373,7 @@
+@@ -373,7 +373,7 @@ static int nbms;
  static long long bm_from, bm_to;
  static void bm_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
      (void)lr;
@@ -3250,6 +4585,8 @@
      uint64_t res = *(volatile uint64_t *)(uintptr_t)x0, mats = *(volatile uint64_t *)(uintptr_t)(x0 + 0x20);
      if (res < GUEST_LO || res >= GUEST_HI || mats < GUEST_LO || mats >= GUEST_HI) return;
      int nb = *(volatile uint16_t *)(uintptr_t)(res + 0x38);
+diff --git a/src/host/zstd_host.c b/src/host/zstd_host.c
+index 04aaeea..0bd0fa7 100644
 --- a/src/host/zstd_host.c
 +++ b/src/host/zstd_host.c
 @@ -25,8 +25,8 @@
@@ -3263,9 +4600,11 @@
  #define AWAY_BYTES (64u << 10)
  #define MAX_DICT (64u << 20)
  #define ADDRESS_LIMIT (1ull << 40)         // above any guest mapping: a field that does not look like an address
+diff --git a/src/runtime/dispatch.c b/src/runtime/dispatch.c
+index 7bef300..c00f9e0 100644
 --- a/src/runtime/dispatch.c
 +++ b/src/runtime/dispatch.c
-@@ -1,308 +1,330 @@
+@@ -1,308 +1,369 @@
 -// Guest address -> recompiled function lookup, and the host (HLE) function registry.
 -// Based on LASRecomp runtime/dispatch.c (MIT); TOTK: three modules linked statically into the executable.
 -#include <pthread.h>
@@ -3600,7 +4939,7 @@
 +
 +// HLE stubs live at fake addresses HLE_BASE + 16*i
 +#define MAX_HLE 4096
-+typedef struct { const char *name; HostFn fn; void *native; char ret; } HleSlot;
++typedef struct HleSlotS { const char *name; HostFn fn; void *native; char ret; } HleSlot;
 +static HleSlot hle_slots[MAX_HLE];
 +static int hle_count;
 +
@@ -3631,9 +4970,25 @@
 +    return e ? e->fn : NULL;
 +}
 +
-+// HLE_NATIVE: the slot being called (set by dispatch_slow, which every host call passes through: host stubs are not
-+// cached in the dispatch cache).
-+static __thread const HleSlot *t_native;
++/* (TSword PS5 0.5.9) What rt_dispatch keeps per thread - its dispatch cache, its preemption flag and the host call it
++   is starting - lives in the guest thread's Cpu, in the padding between fpsr and v that lifted code never touches
++   (cpu.h; guest_cpu_new zeroes it), instead of in thread-locals. The console's titles build with -femulated-tls, where
++   a thread-local is a call to __emutls_get_address and pthread_getspecific: rt_dispatch read two on every indirect
++   call of the game (the dispatch lookup measured 8.8-9.2 ns that way, 1.3-1.5 ns through the Cpu, on a Zen 2 PC with
++   the console SDK's emutls.c), and every host call (NVN, SVCs' HLE functions) wrote and read three more. Cpu's
++   layout, and so the game code id, is unchanged. */
++#define DCACHE 4096
++typedef struct { uint64_t addr; GuestFn fn; } DEnt;
++typedef struct {
++    volatile int *preempt;     // the thread's preemption request flag (threads.c), once it has one
++    DEnt *cache;               // its dispatch cache (DCACHE entries), made at its first indirect call
++    GuestFn hostfn;            // dispatch_slow -> hle_fn_thunk: the HLE function or override being entered
++    const char *hostname;
++    const struct HleSlotS *native;   // dispatch_slow -> hle_native_thunk: the HLE_NATIVE slot being entered
++} CpuDisp;
++_Static_assert(sizeof(CpuDisp) <= sizeof(((Cpu *)0)->_pad), "CpuDisp fits Cpu's padding");
++_Static_assert(offsetof(Cpu, _pad) % 8 == 0, "CpuDisp aligned");
++static inline CpuDisp *disp(Cpu *c) { return (CpuDisp *)(void *)c->_pad; }
 +// The virtual cores (host/threads.c); these defaults where there are none (unit tests, probes)
 +__attribute__((weak)) int runtime_core_away(void) { return 0; }
 +__attribute__((weak)) void runtime_core_back(int *away) { (void)away; }
@@ -3642,23 +4997,28 @@
 +   runs (a callback) runs inside it. Asynchronous preemption (host/threads.c) moves a thread off its virtual core only
 +   at 0: deeper, the host frames below may hold a host lock. */
 +__thread int rt_host_depth;
-+static __thread GuestFn t_hostfn;
++// (TSword PS5 0.4.12) which host call a guest thread is in, for the stall report (host/threads.c)
++__attribute__((weak)) void runtime_thread_host(const char *name) { (void)name; }
 +static void hle_fn_thunk(Cpu *c) {   // an HLE_FUNC or an override, counted in rt_host_depth
-+    GuestFn f = t_hostfn;
++    GuestFn f = disp(c)->hostfn;
++    if (!rt_host_depth) runtime_thread_host(disp(c)->hostname);
 +    rt_host_depth++;
 +    f(c);
 +    rt_host_depth--;
++    if (!rt_host_depth) runtime_thread_host(NULL);
 +}
 +
 +void hle_native_thunk(Cpu *c) {
-+    const HleSlot *s = t_native;
++    const HleSlot *s = disp(c)->native;
 +    uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = s->native;
 +    char kind = s->ret;
 +    int away = 0;
++    if (!rt_host_depth) runtime_thread_host(s->name);
 +    rt_host_depth++;
 +    if (kind >= 'A' && kind <= 'Z') kind += 32, away = runtime_core_away();   // HLE_NATIVE_BLOCKING
 +    uint64_t r = f(c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5], c->x[6], c->x[7]);
 +    rt_host_depth--;
++    if (!rt_host_depth) runtime_thread_host(NULL);
 +    if (away) runtime_core_back(&away);
 +    switch (kind) {
 +    case 'v': break;
@@ -3774,23 +5134,21 @@
 +    return NULL;
 +}
 +
-+// Small direct-mapped cache in front of the binary search
-+#define DCACHE 4096
-+static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
++// Small direct-mapped cache in front of the binary search: the thread's, in its Cpu (CpuDisp)
 +
-+static GuestFn dispatch_slow(Cpu *c) {
++static GuestFn dispatch_slow(Cpu *c, DEnt *dc) {
 +    uint64_t pc = c->pc;
 +    if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
 +        int i = (int)((pc - HLE_BASE) / 16);
 +        if (i < hle_count) {
-+            if (hle_slots[i].native) { t_native = &hle_slots[i]; return hle_native_thunk; }
-+            if (hle_slots[i].fn) { t_hostfn = hle_slots[i].fn; return hle_fn_thunk; }
++            if (hle_slots[i].native) { disp(c)->native = &hle_slots[i]; return hle_native_thunk; }
++            if (hle_slots[i].fn) { disp(c)->hostfn = hle_slots[i].fn; disp(c)->hostname = hle_slots[i].name; return hle_fn_thunk; }
 +            unimpl_pc = pc;
 +            return hle_unimplemented;
 +        }
 +    }
 +    for (int i = 0; i < override_count; i++)
-+        if (overrides[i].addr == pc) { t_hostfn = overrides[i].fn; return hle_fn_thunk; }
++        if (overrides[i].addr == pc) { disp(c)->hostfn = overrides[i].fn; disp(c)->hostname = "a game function's override"; return hle_fn_thunk; }
 +    GuestFn f = dispatch_lookup(pc);
 +    if (!f) {
 +        uint64_t off = 0;
@@ -3798,9 +5156,11 @@
 +        FATAL("no function at %llx (lr=%llx %s+%llx)\n", (unsigned long long)pc, (unsigned long long)c->x[30],
 +              s ? s : "?", (unsigned long long)off);
 +    }
-+    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-+    dcache[h].addr = pc;
-+    dcache[h].fn = f;
++    if (dc) {
++        unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
++        dc[h].addr = pc;
++        dc[h].fn = f;
++    }
 +    return f;
 +}
 +
@@ -3810,11 +5170,29 @@
 +__thread volatile int *rt_preempt_flag;
 +void (*rt_preempt_fn)(void);
 +
++// The thread's preemption flag, from the thread-local until threads.c has set it (then kept in the Cpu: it stays the
++// same until the thread ends), and its dispatch cache, made at its first indirect call.
++static __attribute__((noinline)) volatile int *dispatch_preempt_flag(Cpu *c) {
++    volatile int *f = rt_preempt_flag;
++    if (f) disp(c)->preempt = f;
++    return f;
++}
++static __attribute__((noinline)) DEnt *dispatch_cache_new(Cpu *c) {
++    DEnt *dc = calloc(DCACHE, sizeof *dc);   // (none: every call takes the slow path, as correct, only slower)
++    disp(c)->cache = dc;
++    return dc;
++}
++
 +// Always tail-calls, so chains of indirect jumps don't grow the host stack.
 +void rt_dispatch(Cpu *c) {
-+    if (__builtin_expect(rt_preempt_flag && *rt_preempt_flag, 0)) rt_preempt_fn();
++    CpuDisp *d = disp(c);
++    volatile int *pf = d->preempt;
++    if (__builtin_expect(!pf, 0)) pf = dispatch_preempt_flag(c);
++    if (__builtin_expect(pf && *pf, 0)) rt_preempt_fn();
++    DEnt *dc = d->cache;
++    if (__builtin_expect(!dc, 0)) dc = dispatch_cache_new(c);
 +    unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
-+    GuestFn f = dcache[h].addr == c->pc ? dcache[h].fn : dispatch_slow(c);
++    GuestFn f = dc && dc[h].addr == c->pc ? dc[h].fn : dispatch_slow(c, dc);
 +    __attribute__((musttail)) return f(c);
 +}
 +
@@ -3904,6 +5282,8 @@
 +// The Switch's 19.2 MHz counter: ns * 12 / 625, as a multiply by that ratio in 16.48 fixed point (a 128-bit division
 +// per call before; the game reads the counter often).
 +uint64_t rt_ticks(void) { return (uint64_t)(((unsigned __int128)plat_now_ns() * (((12ull << 48) + 312) / 625)) >> 48); }
+diff --git a/src/runtime/hle.h b/src/runtime/hle.h
+index b9a1af8..7dc55e6 100644
 --- a/src/runtime/hle.h
 +++ b/src/runtime/hle.h
 @@ -1,35 +1,35 @@
@@ -3977,6 +5357,136 @@
 +#define HLE_NATIVE_BLOCKING(sym, cfn, kind)                                                 \
 +    __attribute__((used, section(HLE_SECTION))) static const HleImplEntry                   \
 +        HLE_CAT(hle_entry_, __LINE__) = {sym, hle_native_thunk, (void *)(cfn), (char)((kind) - 32)};
+diff --git a/src/runtime/logcost.c b/src/runtime/logcost.c
+index c9f4f4a..5dc02a8 100644
+--- a/src/runtime/logcost.c
++++ b/src/runtime/logcost.c
+@@ -26,8 +26,103 @@ int __real_vfprintf(FILE *f, const char *fmt, va_list ap);
+ int __real_fputs(const char *s, FILE *f);
+ int __real_fputc(int c, FILE *f);
+ 
++#ifdef __PROSPERO__
++// (TSword PS5 0.4.10) The log written by a thread of its own. Each line was a write to the file from the thread that
++// logged it, and on the console a write took up to seconds (the long-frame lines: "log 4 writes / 3794 ms"): the game's
++// threads waited for the log, frame after frame, until the game made no frames at all. Lines now go into a ring in
++// memory and the writer thread empties it into the file; a full ring drops lines (counted) rather than wait.
++#include <pthread.h>
++#include <string.h>
++#include <unistd.h>
++#define LOG_RING (4u << 20)
++static char g_ring[LOG_RING];
++static uint64_t g_head, g_tail, g_dropped;   // bytes in and out, ever
++static pthread_mutex_t g_rm = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_rc = PTHREAD_COND_INITIALIZER;
++static int g_writer;   // 0 not started, 1 running, -1 none (written directly)
++static int g_fd = -1;   // the log file's own descriptor: fileno(stderr) (on the console freopen does not keep it at 2)
++static void *log_writer(void *unused) {
++    (void)unused;
++    static char buf[65536];
++    for (;;) {
++        pthread_mutex_lock(&g_rm);
++        while (g_head == g_tail) pthread_cond_wait(&g_rc, &g_rm);
++        uint64_t n = g_head - g_tail, dropped = g_dropped;
++        if (n > sizeof buf) n = sizeof buf;
++        for (uint64_t i = 0; i < n; i++) buf[i] = g_ring[(g_tail + i) % LOG_RING];
++        g_dropped = 0;
++        pthread_mutex_unlock(&g_rm);
++        int fd = fileno(stderr);   // (each time: the log may be reopened after the writer started)
++        g_fd = fd;
++        for (size_t done = 0; done < n;) {
++            ssize_t w = write(g_fd, buf + done, (size_t)n - done);
++            if (w <= 0) break;
++            done += (size_t)w;
++        }
++        if (dropped) {
++            char note[96];
++            int l = snprintf(note, sizeof note, "\n[log] %llu bytes of log lines dropped (the file could not keep up)\n",
++                             (unsigned long long)dropped);
++            if (write(g_fd, note, (size_t)l) < 0) {}
++        }
++        pthread_mutex_lock(&g_rm);
++        g_tail += n;
++        pthread_cond_broadcast(&g_rc);
++        pthread_mutex_unlock(&g_rm);
++    }
++    return NULL;
++}
++static int log_push(const char *s, size_t n) {   // 1: taken (or dropped), 0: write it directly
++    if (g_writer < 0) return 0;
++    static __thread int t_holding;   // (a crash handler on the thread that holds the lock: its line goes straight out)
++    if (t_holding) return 0;
++    pthread_mutex_lock(&g_rm);
++    t_holding = 1;
++    if (!g_writer) {
++        // (0.4.11) the writer only once the log is the file: 0.4.10 wrote to descriptor 2, which on the console was
++        // not the log (freopen gave it another number) - its lines were lost, or went into whatever file 2 was
++        g_fd = fileno(stderr);
++        if (g_fd < 0) { g_writer = -1; t_holding = 0; pthread_mutex_unlock(&g_rm); return 0; }
++        pthread_t t;
++        g_writer = pthread_create(&t, NULL, log_writer, NULL) ? -1 : 1;
++        if (g_writer > 0) pthread_detach(t);
++        else { t_holding = 0; pthread_mutex_unlock(&g_rm); return 0; }
++    }
++    if (g_head - g_tail + n > LOG_RING) g_dropped += n;
++    else for (size_t i = 0; i < n; i++) g_ring[(g_head + i) % LOG_RING] = s[i];
++    g_head += g_head - g_tail + n > LOG_RING ? 0 : n;
++    pthread_cond_signal(&g_rc);
++    t_holding = 0;
++    pthread_mutex_unlock(&g_rm);
++    return 1;
++}
++// Before the title ends (plat_fatal_notice): the lines still in the ring onto the file, for at most ms.
++void runtime_log_drain(unsigned ms) {
++    if (g_writer <= 0) return;
++    for (unsigned i = 0; i < ms; i += 10) {
++        pthread_mutex_lock(&g_rm);
++        int empty = g_head == g_tail;
++        pthread_mutex_unlock(&g_rm);
++        if (empty) return;
++        usleep(10000);
++    }
++}
++static __thread char t_line[16384];   // (not on the stack: some game threads have only a few KiB of it)
++#else
++void runtime_log_drain(unsigned ms) { (void)ms; }
++#endif
++
+ int __wrap_vfprintf(FILE *f, const char *fmt, va_list ap) {
+     if (!is_log(f)) return __real_vfprintf(f, fmt, ap);
++#ifdef __PROSPERO__
++    {
++        va_list aq;
++        va_copy(aq, ap);
++        int n = vsnprintf(t_line, sizeof t_line, fmt, aq);
++        va_end(aq);
++        if (n >= 0 && (size_t)n < sizeof t_line && log_push(t_line, (size_t)n)) { atomic_fetch_add(&g_writes, 1); return n; }
++    }
++#endif
+     uint64_t t0 = plat_now_ns();
+     int r = __real_vfprintf(f, fmt, ap);
+     account(t0);
+@@ -44,6 +139,9 @@ int __wrap_fprintf(FILE *f, const char *fmt, ...) {
+ 
+ int __wrap_fputs(const char *s, FILE *f) {
+     if (!is_log(f)) return __real_fputs(s, f);
++#ifdef __PROSPERO__
++    if (log_push(s, strlen(s))) { atomic_fetch_add(&g_writes, 1); return 1; }
++#endif
+     uint64_t t0 = plat_now_ns();
+     int r = __real_fputs(s, f);
+     account(t0);
+@@ -52,6 +150,9 @@ int __wrap_fputs(const char *s, FILE *f) {
+ 
+ int __wrap_fputc(int c, FILE *f) {
+     if (!is_log(f)) return __real_fputc(c, f);
++#ifdef __PROSPERO__
++    { char ch = (char)c; if (log_push(&ch, 1)) { atomic_fetch_add(&g_writes, 1); return (unsigned char)c; } }
++#endif
+     uint64_t t0 = plat_now_ns();
+     int r = __real_fputc(c, f);
+     account(t0);
+diff --git a/src/runtime/platform.h b/src/runtime/platform.h
+index 6fc2330..92b68ec 100644
 --- a/src/runtime/platform.h
 +++ b/src/runtime/platform.h
 @@ -1,86 +1,88 @@
@@ -4154,6 +5664,8 @@
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/src/runtime/rt.h b/src/runtime/rt.h
+index c27aaa6..b6dfa8c 100644
 --- a/src/runtime/rt.h
 +++ b/src/runtime/rt.h
 @@ -1,55 +1,64 @@
@@ -4276,9 +5788,154 @@
 +void *hle_alloc(uint64_t size);
 +void guest_call(Cpu *c, uint64_t addr);
 +void rt_fatal_trace(void) __attribute__((noreturn));
+diff --git a/src/vk/present.c b/src/vk/present.c
+index 01903b2..415ff0e 100644
+--- a/src/vk/present.c
++++ b/src/vk/present.c
+@@ -41,6 +41,23 @@ static uint64_t frames_in;           // under mu
+ static _Atomic uint64_t presented;
+ static _Atomic int resized;
+ 
++#ifdef __PROSPERO__
++/* (TSword PS5) The console menu and the performance overlay (ps5/ut/ui/tsword_ui.cpp: Dear ImGui), drawn over the TV's
++   picture after the game's frame; weak, so the PC's links go without them. */
++__attribute__((weak)) void tsword_ui_record(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext, int fresh,
++                                            uint32_t src_w, uint32_t src_h);
++__attribute__((weak)) int tsword_ui_animating(void);
++__attribute__((weak)) void tsword_ui_swapchain_gone(void);
++static int ui_animating(void) { return tsword_ui_animating && tsword_ui_animating(); }
++/* (TSword PS5) frame generation (ps5/ut/ui/framegen.c, Lossless Scaling's with the player's Lossless.dll): the frames
++   to show before a new game frame, made between it and the one before */
++typedef struct { VkImage img; uint32_t w, h; VkSemaphore timeline; uint64_t value; } tsword_fg_image;
++__attribute__((weak)) int tsword_fg_frame(VkImage src, uint32_t src_w, uint32_t src_h, const int crop[4], VkSemaphore wait_sem,
++                                          uint64_t wait_value, tsword_fg_image *out);
++#else
++static int ui_animating(void) { return 0; }
++#endif
++
+ // Command buffers and sync objects of the present thread (the device is vk.c's).
+ static int create_present_objects(void) {
+     VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+@@ -58,6 +75,9 @@ static int create_present_objects(void) {
+ }
+ 
+ static void destroy_swapchain(void) {
++#ifdef __PROSPERO__
++    if (tsword_ui_swapchain_gone) tsword_ui_swapchain_gone();   // (its views of the images)
++#endif
+     for (uint32_t i = 0; i < nimages; i++) vk.vkDestroySemaphore(vkc.device, render_done[i], NULL);
+     if (swapchain) vk.vkDestroySwapchainKHR(vkc.device, swapchain, NULL);
+     swapchain = VK_NULL_HANDLE;
+@@ -214,7 +234,7 @@ void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int cro
+ }
+ 
+ // One window frame: the newest game frame (out, may be NULL: the cycling colour) fitted with its aspect ratio.
+-static int present_one(uint64_t n, unsigned slot, out_t *out) {
++static int present_one(uint64_t n, unsigned slot, out_t *out, int fresh) {
+     if (atomic_exchange(&resized, 0) || !swapchain) {
+         vk.vkWaitForFences(vkc.device, FRAMES, in_flight, VK_TRUE, UINT64_MAX);   // the present thread's own work only
+         destroy_swapchain();
+@@ -256,10 +276,18 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
+         }
+         void vk_overlay_frame(void);
+         void vk_overlay_record(VkCommandBuffer cb, VkImage dst, VkExtent2D ext, VkFormat fmt, unsigned slot);
+-        vk_overlay_frame();   // the frame counter (overlay.c, F10)
+-        vk_overlay_record(cb, images[idx], extent, format, slot);
++#ifdef __PROSPERO__
++        if (!tsword_ui_record)   // (TSword PS5: its performance overlay in place of the frame counter)
++#endif
++        {
++            vk_overlay_frame();   // the frame counter (overlay.c, F10)
++            vk_overlay_record(cb, images[idx], extent, format, slot);
++        }
+         void vk_text_panel_record(VkCommandBuffer cb, VkImage dst, VkExtent2D ext, VkFormat fmt, unsigned slot);
+         vk_text_panel_record(cb, images[idx], extent, format, slot);   // the software keyboard's field (host/text_entry.c)
++#ifdef __PROSPERO__
++        if (tsword_ui_record) tsword_ui_record(cb, images[idx], format, extent, fresh, (uint32_t)sw, (uint32_t)sh);
++#endif
+     }
+     barrier(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+@@ -295,6 +323,8 @@ static void *present_thread(void *unused) {
+     uint64_t shown = 0;
+     unsigned slot = 0;
+     int last = -1;   // the output image shown last (the game frame repeated under the text field)
++    int pulse = 0;          // (PS5) show the cycling colour once: no game frame for a second before the first frames
++    uint64_t pulses = 1000; // (its colour step, apart from the frame count)
+     int text_entry_visible(void);   // host/text_entry.c
+     for (;;) {
+         pthread_mutex_lock(&mu);
+@@ -302,7 +332,20 @@ static void *present_thread(void *unused) {
+         while (frames_in == shown && !again) {
+             /* While the software keyboard's field is open the game may draw nothing (the thread that asked for it waits):
+                the last frame is shown again with the field over it every 33 ms, so typing shows. */
+-            if (!text_entry_visible() || last < 0) { pthread_cond_wait(&cv, &mu); continue; }
++#ifdef __PROSPERO__
++            /* (TSword PS5 0.4.8) Before the game's first frames have come, a wait of over a second shows the slowly
++               cycling colour again: the first frames compile their shaders (minutes on a console without its saved
++               binaries yet), and a still black screen looked like a freeze. */
++            if ((!(text_entry_visible() || ui_animating()) || last < 0) && frames_in < 10) {
++                struct timespec dl;
++                clock_gettime(CLOCK_REALTIME, &dl);
++                dl.tv_sec += 1;
++                if (pthread_cond_timedwait(&cv, &mu, &dl) == ETIMEDOUT && frames_in == shown) { pulse = 1; break; }
++                continue;
++            }
++#endif
++            /* (TSword PS5) the same while its menu is open: the menu moves even when the game shows nothing new */
++            if (!(text_entry_visible() || ui_animating()) || last < 0) { pthread_cond_wait(&cv, &mu); continue; }
+             struct timespec dl;
+             clock_gettime(CLOCK_REALTIME, &dl);
+             dl.tv_nsec += 33000000;
+@@ -310,6 +353,12 @@ static void *present_thread(void *unused) {
+             if (pthread_cond_timedwait(&cv, &mu, &dl) == ETIMEDOUT && frames_in == shown && g_out[last].state == 0) again = 1;
+         }
+         int pick = -1;
++        if (pulse) {   // (PS5) the cycling colour, the game frame stays where it is
++            pthread_mutex_unlock(&mu);
++            pulse = 0;
++            if (present_one(pulses += 20, slot, NULL, 0)) slot = (slot + 1) % FRAMES;
++            continue;
++        }
+         if (again) pick = last;
+         else {
+             shown = frames_in;   // frames that came while the last one was shown are skipped: only the newest counts
+@@ -326,7 +375,29 @@ static void *present_thread(void *unused) {
+             uint64_t at = g_out[pick].not_before, now = runtime_now_ns();
+             if (at > now && at - now < 500000000ull) plat_sleep_until_ns(at);
+         }
+-        if (present_one(shown, slot, pick >= 0 ? &g_out[pick] : NULL)) slot = (slot + 1) % FRAMES;
++#ifdef __PROSPERO__
++        /* (TSword PS5) Frame generation: the frames made between the last game frame and this one first, then this
++           one, spread evenly over the time between the game's frames (its average) */
++        static uint64_t last_real_ns, period_ns;
++        if (pick >= 0 && !again && tsword_fg_frame) {
++            uint64_t now = runtime_now_ns();
++            if (last_real_ns && now - last_real_ns < 200000000ull)
++                period_ns = period_ns ? (period_ns * 7 + (now - last_real_ns)) / 8 : now - last_real_ns;
++            last_real_ns = now;
++            tsword_fg_image fg[4];
++            out_t *o = &g_out[pick];
++            int made = tsword_fg_frame(o->img, o->w, o->h, o->crop, o->timeline, o->value, fg);
++            uint64_t step = made > 0 && period_ns ? period_ns / (uint64_t)(made + 1) : 0;
++            if (step > 50000000ull) step = 50000000ull;   // (a pause: no long waits)
++            for (int i = 0; i < made; i++) {
++                out_t g = {.img = fg[i].img, .w = fg[i].w, .h = fg[i].h, .timeline = fg[i].timeline, .value = fg[i].value};
++                if (i) plat_sleep_until_ns(now + step * (uint64_t)i);
++                if (present_one(shown, slot, &g, 0)) slot = (slot + 1) % FRAMES;
++            }
++            if (made > 0) plat_sleep_until_ns(now + step * (uint64_t)made);
++        }
++#endif
++        if (present_one(shown, slot, pick >= 0 ? &g_out[pick] : NULL, !again)) slot = (slot + 1) % FRAMES;
+         if (pick >= 0) {
+             pthread_mutex_lock(&mu);
+             g_out[pick].state = 0;
+diff --git a/tools/gen_game.py b/tools/gen_game.py
+index b9e5afe..93feea5 100644
 --- a/tools/gen_game.py
 +++ b/tools/gen_game.py
-@@ -10,7 +10,8 @@
+@@ -10,7 +10,8 @@ import sys
  import time
  
  ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -4288,9 +5945,35 @@
  # Windows exit codes of a lifter that crashed (issue #30: all three ended with 3221226505 and an empty summary)
  CRASHES = {0xC0000005: 'access violation in native code (unicorn / capstone / lz4 or Python itself)',
             0xC0000409: 'fast fail: Python or a native module aborted (a fatal error, a failed allocation, a stack check)',
+diff --git a/tools/lifter/gen.py b/tools/lifter/gen.py
+index 79392e0..b72f866 100644
 --- a/tools/lifter/gen.py
 +++ b/tools/lifter/gen.py
-@@ -643,7 +643,7 @@
+@@ -45,12 +45,21 @@ def sext26(w):
+     return v - 0x04000000 if v & 0x02000000 else v
+ 
+ 
++# (TSword PS5) Named by the PC's layout wherever the code is lifted to (tools/lifter/bases.py): the PS5's lifted
++# functions carry the PC's names, so the PC's profile of the game's code (pgo/, tools/build_game.py) finds them
++# (ps5/ut-overlay/tools/build_ps5.py). The PC's own names are unchanged.
++try:
++    from bases import MAIN as _MAIN, PC_MAIN as _PC_MAIN
++except ImportError:
++    _MAIN = _PC_MAIN = 0
++
++
+ def fname(a):
+-    return f'f_{a:x}'
++    return f'f_{a - _MAIN + _PC_MAIN:x}'
+ 
+ 
+ def fbname(a):
+-    return f'fb_{a:x}'
++    return f'fb_{a - _MAIN + _PC_MAIN:x}'
+ 
+ 
+ def sanitize(sym):
+@@ -643,7 +652,7 @@ class Module:
  
      # Functions lifted without locals: their hand-written C (tools/lifter/patches.py) reads and writes the Cpu, and the
      # frame-rate controller (main+0x2db174) gets X21 changed by nvnWindowSetPresentInterval under it (hle_nvn.c).
@@ -4299,19 +5982,21 @@
      reg_locals = 0       # set by main(): registers per function in C locals (tools/lifter/regs.py), 0: none
      split_all = True     # set by main(): functions with an unresolved branch get their dispatch in fb_<entry>
      guesses = {}         # scan(): an unresolved br's likely targets (tried before its fallback)
+diff --git a/tools/lifter/patches.py b/tools/lifter/patches.py
+index f433175..a252d08 100644
 --- a/tools/lifter/patches.py
 +++ b/tools/lifter/patches.py
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,9 @@ fails loudly instead of changing the wrong code. Runtime switches live in src/gf
  """
  
  
-+from bases import BASES, MAIN as _MAIN, pc   # (TSword PS5: the bases the code is lifted to)
++from bases import BASES, MAIN as _MAIN, PC_MAIN as _PC_MAIN, pc   # (TSword PS5: the bases the code is lifted to)
 +
 +
  def expect(gen, addr, word, what):
      got = gen.word(addr)
      if got != word:
-@@ -21,7 +24,7 @@
+@@ -21,7 +24,7 @@ def drs_off(gen, addr):
      image quality is better at a fixed size and upscaling will come from FSR."""
      expect(gen, addr, 0x360042e8, 'drs_off')   # tbz w8, #0, 0x800584c3c
      return ('{ extern int totk_drs_enabled(void); '
@@ -4320,7 +6005,7 @@
  
  
  # ---- Frame rate (60 fps and other limits without the game running fast). The sites and what each one does are from
-@@ -29,7 +32,7 @@
+@@ -29,7 +32,7 @@ def drs_off(gen, addr):
  # checked against the 1.4.3 main; there they are machine-code veneers, here each site is C that reads the step from the
  # runtime (src/host/frame_rate.c) and takes the original instruction when its switch is off. The switches are read every
  # time (the limit can change while playing: 30 is the shipping code).
@@ -4329,7 +6014,19 @@
  
  
  def word_or(gen, addr, orig, repl, cond, what):
-@@ -210,7 +213,7 @@
+@@ -201,8 +204,9 @@ def cooldown(gen, addr):   # movi v1.2s, #0x34, lsl #24 (FLT_EPSILON) -> movi v1
+ def zstd_call(word, target, host):
+     def f(gen, addr):
+         expect(gen, addr, word, 'zstd call')
+-        return (f'{{ extern int totk_zstd_native(void); extern void {host}(Cpu *c); extern void f_{target:x}(Cpu *c); '
+-                f'c->x[30] = {addr + 4:#x}ull; if (totk_zstd_native()) {host}(c); else f_{target:x}(c); }}')
++        name = f'f_{target - _MAIN + _PC_MAIN:x}'   # (gen.py fname: the PC's name)
++        return (f'{{ extern int totk_zstd_native(void); extern void {host}(Cpu *c); extern void {name}(Cpu *c); '
++                f'c->x[30] = {addr + 4:#x}ull; if (totk_zstd_native()) {host}(c); else {name}(c); }}')
+     return f
+ 
+ 
+@@ -210,7 +214,7 @@ def zstd_call(word, target, host):
  # back-edge; the bases are tools/gen_game.py MODULES.
  def _spins():
      import os
@@ -4338,7 +6035,7 @@
      out = {}
      with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'spin_waits_v143.txt')) as f:
          for line in f:
-@@ -240,7 +243,7 @@
+@@ -240,7 +244,7 @@ def ability_target_guard(gen, addr):   # cbz x21, #0x801bd01f0
      expect(gen, addr - 4, 0xf9400115, 'ability target guard')   # ldr x21, [x8]
      expect(gen, addr, 0xb4000155, 'ability target guard')       # cbz x21, #0x801bd01f0
      return ('{ extern int totk_ability_target_ok(uint64_t owner, uint64_t result, uint64_t actor); '
@@ -4347,7 +6044,7 @@
  
  
  # The mouse camera (src/host/mouse_direct.c, which says what each site holds). Sites and words from totk-pc-recomp
-@@ -301,7 +304,7 @@
+@@ -301,7 +305,7 @@ PATCHES = {
      MAIN + 0x2b036c: cooldown,
      **{MAIN + a: zstd_call(w, t, 'totk_zstd_multiframe' if t == ZSTD_MULTI else 'totk_zstd_using_ddict')
         for a, (w, t) in ZSTD_SITES.items()},
@@ -4356,9 +6053,11 @@
      MAIN + 0x585e50: scene_size(0),
      MAIN + 0x585e60: scene_size(1),
      MAIN + 0xbdb584: output_size,
+diff --git a/tools/mods_code.py b/tools/mods_code.py
+index 661d56c..efe07d5 100644
 --- a/tools/mods_code.py
 +++ b/tools/mods_code.py
-@@ -29,7 +29,8 @@
+@@ -29,7 +29,8 @@ sys.path.insert(0, str(ROOT / 'tools'))
  sys.path.insert(0, str(ROOT / 'tools/lifter'))
  
  TITLE_ID = '0100F2C0115B6000'

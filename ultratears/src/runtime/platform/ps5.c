@@ -480,6 +480,29 @@ int scePthreadGetaffinity(pthread_t, uint64_t *);
 static uint64_t g_host_cpus, g_core_cpus[3], g_guest_cpus;
 static int g_pin;
 
+/* (TSword PS5 0.5.11) The console's eight Zen 2 cores are two CCXs of four, each with its own 4 MiB L3: data one
+   core writes reaches a core of the other CCX through memory-side links, 2-3x slower than inside one, and each L3
+   keeps its own copy. 0.5.3 put the game's three cores on the last whole cores - CPUs 6-7, 8-9, 10-11, one in the
+   first CCX and two in the second - so the game's main thread and its workers, which hand each other work and data
+   all frame, did it across the CCXs. Now the three are whole cores of one CCX (the one with the most, leaving its
+   first core to the system and our other threads), and everything else runs on the cores left. Each CPU's CCX is read
+   from the CPU itself (CPUID 0x8000001E / 0x8000001D, as Cloudiny's totk-ps5-recomp does, MIT), else CPU / 8.
+   TOTK_PS5_CCX=0: 0.5.3's placement. */
+#include <cpuid.h>
+static int cpu_l3(int cpu) {   // the L3 (CCX) a CPU belongs to, run on it once; -1: unknown
+    if (scePthreadSetaffinity(pthread_self(), 1ull << cpu) != 0) return -1;
+    sched_yield();
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(0x80000000, &a, &b, &c, &d) || a < 0x8000001e) return cpu / 8;
+    __cpuid_count(0x8000001e, 0, a, b, c, d);
+    unsigned apic = a;
+    __cpuid_count(0x8000001d, 3, a, b, c, d);
+    if (!(a & 0x1f) || ((a >> 5) & 7) != 3) return cpu / 8;
+    unsigned share = ((a >> 14) & 0xfff) + 1, sh = 0;
+    while ((1u << sh) < share) sh++;
+    return (int)(apic >> sh);
+}
+
 static void cpu_placement(void) {
     const char *e = getenv("TOTK_PS5_PIN");
     uint64_t all = 0;
@@ -497,16 +520,39 @@ static void cpu_placement(void) {
         return;
     }
     // the game's cores on the last whole cores (the first ones carry the system's own work where it has any)
+    int pick[3] = {pairs[np - 3], pairs[np - 2], pairs[np - 1]};
+    const char *ccx_env = getenv("TOTK_PS5_CCX");
+    if (!(ccx_env && *ccx_env == '0')) {   // (0.5.11) three whole cores of one CCX
+        int l3[8], best = -1, bestn = 0;
+        for (int k = 0; k < np; k++) l3[k] = cpu_l3(pairs[k]);
+        scePthreadSetaffinity(pthread_self(), all);
+        for (int k = 0; k < np; k++) {
+            int n = 0;
+            for (int j = 0; j < np; j++) n += l3[j] == l3[k] && l3[k] >= 0;
+            if (n > bestn) best = l3[k], bestn = n;
+        }
+        if (bestn >= 3) {
+            int got = 0, skip = bestn >= 4;   // (four in the CCX: its first stays with the system and our threads)
+            for (int k = 0; k < np && got < 3; k++) {
+                if (l3[k] != best) continue;
+                if (skip) { skip = 0; continue; }
+                pick[got++] = pairs[k];
+            }
+            fprintf(stderr, "[cpu] CCXs of the whole cores:");
+            for (int k = 0; k < np; k++) fprintf(stderr, " %d-%d:%d", pairs[k], pairs[k] + 1, l3[k]);
+            fprintf(stderr, "; the game's three cores in CCX %d (TOTK_PS5_CCX=0: 0.5.3's placement)\n", best);
+        } else
+            fprintf(stderr, "[cpu] no CCX with three whole cores: 0.5.3's placement\n");
+    }
     uint64_t guest = 0;
-    for (int i = 0; i < 3; i++) g_core_cpus[i] = 3ull << pairs[np - 3 + i], guest |= g_core_cpus[i];
+    for (int i = 0; i < 3; i++) g_core_cpus[i] = 3ull << pick[i], guest |= g_core_cpus[i];
     g_host_cpus = all & ~guest;
     g_guest_cpus = guest;
     g_pin = 1;
     scePthreadSetaffinity(pthread_self(), g_host_cpus);
     fprintf(stderr, "[cpu] %d CPUs (mask %llx): the game's cores 0-2 on CPUs %d-%d, %d-%d, %d-%d; every other thread on "
             "mask %llx (TOTK_PS5_PIN=0: the scheduler's)\n", __builtin_popcountll(all), (unsigned long long)all,
-            pairs[np - 3], pairs[np - 3] + 1, pairs[np - 2], pairs[np - 2] + 1, pairs[np - 1], pairs[np - 1] + 1,
-            (unsigned long long)g_host_cpus);
+            pick[0], pick[0] + 1, pick[1], pick[1] + 1, pick[2], pick[2] + 1, (unsigned long long)g_host_cpus);
 }
 
 // (host/threads.c core_take: a game thread holding that core, the first time since it held another)
